@@ -2,6 +2,7 @@
 build/
 dist/
 out/
+huggingface/
 
 # Python / editors / logs
 .venv/
