@@ -1,8 +1,8 @@
 # muse-strata-vram16gb-blackwell
 
-16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack and reproducible build system, purpose-built for running **[`muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin-c/muse-glimmer-1.5-pyrin-custom-v5)** (and compatible `Muse-Glimmer-1.5-30B` GGUFs) up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
+16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack and reproducible build system, purpose-built for running **[`muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v5)** (and compatible `Muse-Glimmer-1.5-30B` GGUFs) up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
 
-> **Companion Model (Hugging Face)**: [`muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin-c/muse-glimmer-1.5-pyrin-custom-v5) (`10.220 GiB` LLM + bundled `1.914 GiB` `mmproj-Q8_0`) — quantized specifically to match this engine's `13/13` zero-spill 1M VRAM ceiling and raw `IQ2/IQ3` fused Blackwell kernels.
+> **Companion Model (Hugging Face)**: [`PyRin/muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v5) (`10.220 GiB` LLM + bundled `1.914 GiB` `mmproj-Q8_0`) — quantized specifically to match this engine's `13/13` zero-spill 1M VRAM ceiling and raw `IQ2/IQ3` fused Blackwell kernels.
 
 Upstream engines are tracked as pure, unmodified Git submodules under `vendor/`, and every customization is maintained as an auditable, ordered patch series under `patches/`.
 
@@ -72,7 +72,7 @@ cd muse-strata-vram16gb-blackwell
 1. Download the companion V5 model + bundled `mmproj` from Hugging Face:
 
 ```powershell
-hf download PyRin-c/muse-glimmer-1.5-pyrin-custom-v5 `
+hf download PyRin/muse-glimmer-1.5-pyrin-custom-v5 `
   muse-glimmer-1.5-pyrin-custom-v5.gguf `
   mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf `
   --local-dir .\models
