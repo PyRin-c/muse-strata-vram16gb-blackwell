@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0008)
+│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0009)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Windows 共通起動本体
@@ -111,6 +111,7 @@ muse-strata-vram16gb-blackwell/
 4. **`0004-ssd-persistent-disk-cache.patch`** — C1 ソロ向け `.glmkv` 自動＆明示 SSD 永続 KV プロンプトキャッシュ（`glimmer_disk_cache.hpp`, `--disk-cache-dir`, `--disk-cache-max-mib`, `--disk-cache-min-tokens`）。
 5. **`0005-muse-tool-markup-retry.patch`** — `terminal/serve` の `MuseOutputParser` 向けインラインツールコールマークアップ自動リトライ対応（単体テスト 25/25 PASS）。
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — 135K 超過時の Suffix 履歴サイレント凍結修正（`kGenReserve = 16384` ＋安全スライディング圧縮）、GPU Prefill と並列化した非同期 CPU SAM 構築、DFlash-2 協調 Wide-32/64 昇格ゲーティング＆ミスクールダウン、および `suffix_offered`/`suffix_accepted` 統計分離。
+9. **`0009-glimmer-s2-paired-prefill.patch`** — S1 に加えて `GLIMMER_S2_PAIR=1` を設定すると、V5 の連続する2チャンクで変換済み重みを共有します。チャンク長 512 または 1024、`--serve-stdio` の `reuse=false` などのコールド入力と教師強制が対象です。末尾 2,048 トークンにかかるチャンク、進捗通知やキャッシュ再利用を伴う生成は従来経路を使います。既定は無効です。比較用に `0` で同じメモリ配置の S1 単独、`2` で2チャンク処理のみを選べます。
 8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — Glimmer V5 の IQ2・IQ3 重みを NVFP4 に展開する際、10 MiB の表を使います。単一 GPU・単一スロットの SM120 で、対応する行列と 512 トークン以上のチャンクが対象です。ビルド後、起動前に `GLIMMER_S1_LUT=1` を設定すると有効になります。既定は無効です。
 7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Global KV 向け非対称量子化形式 `--kv nvfp4_v2`（Key `NVFP4` `144 B/tok` ＋ Value 非対称 2-bit block-128 `72 B/tok` ＝ `216 B/層/tok`、1M で `-0.914 GiB`・全 FlashAttention/Split-K/Paged/`.glmkv` ディスクキャッシュ完全対応）および `> 512K` 限定ワークスペース節約（自動 `chunk=512`・`solo_logit_cap=32`・`tile_deq_pool=32 MiB`、合計 `-1.15 GiB`、`<= 512K` 完全無影響）。
 

@@ -7,3 +7,4 @@
 0006-suffix-1m-dflash-cooperative.patch
 0007-nvfp4-v2-asym-kv-and-1m-workspace.patch
 0008-glimmer-s1-iq-nvfp4-lut.patch
+0009-glimmer-s2-paired-prefill.patch
