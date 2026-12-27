@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0010)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0011)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -115,6 +115,21 @@ muse-strata-vram16gb-blackwell/
 8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
 9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
 10. **`0010-glimmer-s4-global-pair-max.patch`** — Set `GLIMMER_S4_GLOBAL=1` before launch to double-buffer K/V and reduce FP16 score maxima in SM120 Global Attention. Disabled by default. Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
+11. **`0011-glimmer-m1-weight-pool.patch`** — Set `GLIMMER_M1_POOL=1` to allocate the quantized matrices of all 52 V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Off by default.
+
+#### Try 1M with 512-token chunks on Windows
+
+Use an executable built with patches through 0011. The following settings apply to the current PowerShell session. To select another Strata build, pass its path via `-StrataExe`.
+
+```powershell
+$env:GLIMMER_M1_POOL = '1'
+$env:GLIMMER_S1_LUT = '1'
+$env:GLIMMER_S2_PAIR = '1'
+$env:GLIMMER_S4_GLOBAL = '1'
+.\serve_1m.ps1 -PrefillChunk 512
+```
+
+Look for `[m1] pooled target weights` at startup. Unsupported configurations or insufficient memory for the pool log `[m1] inactive` and use the original allocator. Prefix reuse and progress callbacks can bypass S2. Check the actual `[s2] mode=1 pairs=` count at shutdown. The [V5 integration test](tests/m1_weight_pool.py) compares teacher-forced results and DFlash generation with the pool off and on, and checks fallback at 512K.
 
 ### `patches/llama.cpp/`
 1. **`0001-swa-kv-cache-type.patch`** — Adds `--cache-type-k-swa` and `--cache-type-v-swa` to decouple Sliding Window Attention (SWA) KV quantization from Global Attention KV quantization (e.g., SWA `q8_0` + Global `q4_0`).
