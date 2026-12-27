@@ -1,6 +1,8 @@
 # muse-strata-vram16gb-blackwell
 
-16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack and reproducible build system for running **Muse-Glimmer-1.5-30B** up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
+16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack and reproducible build system, purpose-built for running **[`muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin-c/muse-glimmer-1.5-pyrin-custom-v5)** (and compatible `Muse-Glimmer-1.5-30B` GGUFs) up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
+
+> **Companion Model (Hugging Face)**: [`muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin-c/muse-glimmer-1.5-pyrin-custom-v5) (`10.220 GiB` LLM + bundled `1.914 GiB` `mmproj-Q8_0`) — quantized specifically to match this engine's `13/13` zero-spill 1M VRAM ceiling and raw `IQ2/IQ3` fused Blackwell kernels.
 
 Upstream engines are tracked as pure, unmodified Git submodules under `vendor/`, and every customization is maintained as an auditable, ordered patch series under `patches/`.
 
@@ -30,7 +32,6 @@ muse-strata-vram16gb-blackwell/
 │   ├── apply_patches.ps1
 │   ├── build_strata.ps1
 │   └── build_llama.ps1
-├── huggingface/         # Local HF model staging (git-ignored)
 └── build/               # Out-of-tree build artifacts (git-ignored)
 ```
 
@@ -51,7 +52,7 @@ muse-strata-vram16gb-blackwell/
 
 ```powershell
 # 1. Clone with submodules
-git clone --recursive <repo-url>
+git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
 # 2. Apply patch series cleanly onto vendor/ submodules
@@ -66,25 +67,36 @@ cd muse-strata-vram16gb-blackwell
 # Output: build\llama.cpp\bin\Release\llama-{server,quantize,imatrix,perplexity,bench}.exe
 ```
 
-### Recommended 1M Context Launch (`strata-glimmer`)
+### Recommended 1M Context Launch (`strata-glimmer` + `muse-glimmer-1.5-pyrin-custom-v5`)
 
-Download the companion official Meta DFlash-2 drafter from [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (Apache-2.0):
+1. Download the companion V5 model + bundled `mmproj` from Hugging Face:
 
 ```powershell
-hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir .
+hf download PyRin-c/muse-glimmer-1.5-pyrin-custom-v5 `
+  muse-glimmer-1.5-pyrin-custom-v5.gguf `
+  mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf `
+  --local-dir .\models
 ```
 
-Then launch `strata-glimmer.exe` with `muse-glimmer-1.5-pyrin-custom-v5.gguf` + bundled `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`:
+2. Download the official Meta DFlash-2 drafter from [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (Apache-2.0):
+
+```powershell
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF `
+  dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf `
+  --local-dir .\models
+```
+
+3. Launch `strata-glimmer.exe` (1M context, 13/13 GPU NVFP4 KV zero-spill, DFlash-2 + Suffix, 50L CPU Vision):
 
 ```powershell
 .\build\strata\Release\strata-glimmer.exe --serve `
-  --model muse-glimmer-1.5-pyrin-custom-v5.gguf `
+  --model .\models\muse-glimmer-1.5-pyrin-custom-v5.gguf `
   --ctx 1048576 `
   --kv nvfp4 --kv-swa q8_0 `
   --elastic 1 --kv-init 65536 --prefill-chunk 1024 `
   --suffix 1 --host-selector 1 `
-  --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf `
-  --mmproj mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --vision-mode cpu
+  --draft .\models\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf `
+  --mmproj .\models\mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --vision-mode cpu
 ```
 
 ## License
