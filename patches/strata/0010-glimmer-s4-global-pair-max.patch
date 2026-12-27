@@ -1,0 +1,341 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1086,6 +1086,7 @@
+     int sm_minor = 0;
+     int sm_count = 0;
+     bool is_uma = false;
++    fatc::S4Global s4;
+     bool volta_prefill70_ok = false;
+     bool volta_split70_ok = false;
+     bool volta_tables_init = false;
+@@ -1245,6 +1246,11 @@
+         fp8_cache.clear();
+         fp8_ada_cache.clear();
+         mxfp8_cache.clear();
++        if (s4.requested) {
++            std::fprintf(stderr, "[s4] ready=%d single=%llu segmented=%llu fallback=%llu unaligned=%llu wide=%llu\n",
++                         int(s4.ready), s4.single, s4.segmented, s4.fallback, s4.unaligned, s4.wide);
++            s4 = {};
++        }
+         if (s1_table) std::fprintf(stderr,"[s1] completed eligible projections: %llu\n",
+                                    static_cast<unsigned long long>(s1_calls));
+         if(s2_joined){
+@@ -2840,6 +2846,7 @@
+             w.sm_minor = prop.minor;
+             w.sm_count = prop.multiProcessorCount;
+             w.is_uma = (prop.integrated != 0);
++            w.s4.init(prop);
+             if (w.sm_major == 7 && w.sm_minor == 0) {
+                 if (tiles70::has_sm70_device_code(d)) {
+                     tiles70::init_device_tables(d);
+@@ -5974,7 +5981,7 @@
+                     fatc::launch_flash_prefill_gqa16_tc(
+                         fatc::kKvFp16, w.q, stage_k, stage_v, w.attn_out,
+                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+-                        0, end_tokens, attn_scale, w.sm_major, w.stream)) {
++                        0, end_tokens, attn_scale, w.sm_major, w.stream, {&w.s4, cur_pos0, max_ctx})) {
+                     return;
+                 }
+             }
+@@ -5998,7 +6005,7 @@
+                         !fatc::launch_flash_prefill_gqa16_seg(
+                             w.q, stage_k, stage_v, w.attn_out, st_m, st_l, w.d_pos, T,
+                             cfg.n_head, cfg.n_kv, cfg.head_dim, s0, s1, s1 == end_tokens,
+-                            attn_scale, w.stream)) {
++                            attn_scale, w.stream, {&w.s4, cur_pos0, max_ctx})) {
+                         throw std::runtime_error("segmented KV prefill attention failed");
+                     }
+                 }
+diff --git a/engine/src/glimmer/glimmer_flash_attn_tc.cuh b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+--- a/engine/src/glimmer/glimmer_flash_attn_tc.cuh
++++ b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+@@ -684,7 +684,8 @@
+ // ============================================================================
+ // SEG = true processes keys [seg_beg, seg_end) only (seg_beg % 64 == 0, cache row 0 = key seg_beg). Between segments the
+ // unnormalized accumulators live in `out` and the per-row running max / denominator in st_m / st_l [T, n_head].
+-template <bool SEG>
++// PAIR_MAX is restricted to aligned, fully staged Global tiles (see StagedGlobal below).
++template <bool SEG, bool PAIR_MAX = false>
+ __global__ void __launch_bounds__(256, 1) k_flash_prefill_gqa16_tc_bm128(
+     const float* __restrict__ q_in,
+     const void* __restrict__ cache_k,
+@@ -718,12 +719,13 @@
+
+     const int qr0 = q_base + warp * 16 + g;
+     const int qr1 = qr0 + 8;
+-    const bool vq0 = (qr0 < T);
+-    const bool vq1 = (qr1 < T);
++    const bool vq0 = PAIR_MAX || (qr0 < T);
++    const bool vq1 = PAIR_MAX || (qr1 < T);
+     const int qp0 = pos0 + qr0;
+     const int qp1 = pos0 + qr1;
+
+     // 64 KiB dynamic shared memory: s_q[128][128] (32 KiB) + s_k[64][128] (16 KiB) + s_v[64][128] (16 KiB).
++    // S4 adds a second 32 KiB K/V pair immediately after the first one.
+     extern __shared__ __align__(16) uint16_t smem_raw[];
+     uint16_t (*s_q)[D] = reinterpret_cast<uint16_t (*)[D]>(smem_raw);
+     uint16_t (*s_k)[D] = reinterpret_cast<uint16_t (*)[D]>(smem_raw + BM * D);
+@@ -739,7 +741,7 @@
+         const int c8 = lane >> 1;
+         const int sub4 = lane & 1;
+         uint32_t* dst = reinterpret_cast<uint32_t*>(&s_q[sr][swiz(sr, c8) + sub4 * 4]);
+-        if (qr < T) {
++        if (PAIR_MAX || qr < T) {
+             const float4 qv = __ldg(reinterpret_cast<const float4*>(
+                 q_in + (static_cast<size_t>(qr) * n_head + h) * D + lane * 4));
+             dst[0] = pack_h2(qv.x * scale_log2e, qv.y * scale_log2e);
+@@ -760,8 +762,8 @@
+         acc_f[jd][0] = 0.0f; acc_f[jd][1] = 0.0f; acc_f[jd][2] = 0.0f; acc_f[jd][3] = 0.0f;
+     }
+
+-    const int q_end = min(T, q_base + BM);
+-    const bool is_swa = (sw_win > 0);
++    const int q_end = PAIR_MAX ? q_base + BM : min(T, q_base + BM);
++    const bool is_swa = !PAIR_MAX && (sw_win > 0);
+     const int k_beg = SEG ? seg_beg : (is_swa ? max(0, pos0 + q_base - sw_win + 1) : 0);
+     const int k_end = SEG ? min(pos0 + q_end, seg_end) : (pos0 + q_end);
+     const int k_org = SEG ? seg_beg : 0;
+@@ -800,22 +802,28 @@
+         for (int rep = 0; rep < NK16; ++rep) {
+             const int ki = rep * 16 + ld_r0;
+             uint16_t* dptr = &s_dst[ki][swiz(ki, ld_c8)];
+-            if (ki < n_k) {
+-                const int slot = SEG ? (kt + ki - k_org) : sw_slot_fast(kt + ki, kv_cap, kv_mask);
++            if (PAIR_MAX || ki < n_k) {
++                const int slot = (SEG || PAIR_MAX) ? (kt + ki - k_org) : sw_slot_fast(kt + ki, kv_cap, kv_mask);
+                 const __half* sp = g_ptr + (static_cast<size_t>(slot) * n_kv + kvh) * D + ld_c8 * 8;
+                 cp16_async(dptr, sp);
+             } else {
+                 *reinterpret_cast<uint4*>(dptr) = make_uint4(0u, 0u, 0u, 0u);
+             }
+         }
++        if constexpr (!PAIR_MAX) cp_commit();
++    };
++
++    const __half* ck_h = static_cast<const __half*>(cache_k);
++    const __half* cv_h = static_cast<const __half*>(cache_v);
++
++    auto load_pair = [&](int kt, int offset) {
++        load_kv_fp16_async(s_k + offset, ck_h, kt, BN);
++        load_kv_fp16_async(s_v + offset, cv_h, kt, BN);
+         cp_commit();
+     };
+-
+-    const __half* ck_h = static_cast<const __half*>(cache_k);
+-    const __half* cv_h = static_cast<const __half*>(cache_v);
+-
+     if (k_beg < k_end) {
+-        load_kv_fp16_async(s_k, ck_h, k_beg, min(BN, k_end - k_beg));
++        if constexpr (PAIR_MAX) load_pair(k_beg, 0);
++        else load_kv_fp16_async(s_k, ck_h, k_beg, min(BN, k_end - k_beg));
+     }
+
+     const int q_ld_r = warp * 16 + (lane & 15);
+@@ -826,11 +834,17 @@
+     const int v_ld_c_in = (lane >> 4) & 1;
+
+     for (int kt = k_beg; kt < k_end; kt += BN) {
+-        const int n_k = min(BN, k_end - kt);
++        const int n_k = PAIR_MAX ? BN : min(BN, k_end - kt);
+         cp_wait0();
+         __syncthreads();
+
+-        load_kv_fp16_async(s_v, cv_h, kt, n_k);
++        // The barrier also finishes every warp's reads of the previous pair before reuse.
++        const int offset = PAIR_MAX ? (((kt - k_beg) / BN) & 1) * (2 * BN) : 0;
++        if constexpr (PAIR_MAX) {
++            if (kt + BN < k_end) load_pair(kt + BN, 2 * BN - offset);
++        } else {
++            load_kv_fp16_async(s_v, cv_h, kt, n_k);
++        }
+
+         uint32_t s_h2[NK8][2];
+ #pragma unroll
+@@ -843,26 +857,42 @@
+             for (int k2 = 0; k2 < NK16; ++k2) {
+                 uint32_t b[4];
+                 const int kr = k2 * 16 + k_ld_r_in;
+-                ldsm_x4(b, &s_k[kr][swiz(kr, kd * 2 + k_ld_c_in)]);
++                ldsm_x4(b, &s_k[offset + kr][swiz(kr, kd * 2 + k_ld_c_in)]);
+                 mma_f16_acc16_m16n8k16(s_h2[2 * k2 + 0], a[0], a[1], a[2], a[3], b[0], b[1]);
+                 mma_f16_acc16_m16n8k16(s_h2[2 * k2 + 1], a[0], a[1], a[2], a[3], b[2], b[3]);
+             }
+         }
+
+         float s_reg[NK8][4];
+-#pragma unroll
+-        for (int kn = 0; kn < NK8; ++kn) {
+-            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][0]));
+-            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][1]));
+-            s_reg[kn][0] = f0.x; s_reg[kn][1] = f0.y;
+-            s_reg[kn][2] = f1.x; s_reg[kn][3] = f1.y;
+-        }
++        auto widen_scores = [&]() {
++#pragma unroll
++            for (int kn = 0; kn < NK8; ++kn) {
++                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][0]));
++                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[kn][1]));
++                s_reg[kn][0] = f0.x; s_reg[kn][1] = f0.y;
++                s_reg[kn][2] = f1.x; s_reg[kn][3] = f1.y;
++            }
++        };
+
+         const bool all_inside = (n_k == BN) &&
+                                 ((kt + BN - 1) <= (pos0 + q_base)) &&
+                                 (!is_swa || ((pos0 + q_end - 1) - kt) < sw_win);
+         float tm0 = -1e30f, tm1 = -1e30f;
+-        if (all_inside) {
++        if (!PAIR_MAX || !all_inside) widen_scores();
++        if (PAIR_MAX && all_inside) {
++            // QK already produced half scores. Compare them in pairs before widening.
++            auto row_max = [&](int row) {
++                __half2 a[NK8];
++#pragma unroll
++                for (int i = 0; i < NK8; ++i) a[i] = *reinterpret_cast<const __half2*>(&s_h2[i][row]);
++#pragma unroll
++                for (int i = 0; i < 4; ++i) a[i] = __hmax2(a[i], a[i + 4]);
++                const float2 f = __half22float2(__hmax2(__hmax2(a[0], a[2]), __hmax2(a[1], a[3])));
++                return fmaxf(f.x, f.y);
++            };
++            tm0 = row_max(0);
++            tm1 = row_max(1);
++        } else if (all_inside) {
+ #pragma unroll
+             for (int kn = 0; kn < NK8; ++kn) {
+                 if (vq0) {
+@@ -930,6 +960,7 @@
+         m_row0 = mn0;
+         m_row1 = mn1;
+
++        if (PAIR_MAX && all_inside) widen_scores();
+         float tl0 = 0.0f, tl1 = 0.0f;
+         uint32_t rp[NK16][4];
+         if (all_inside && vq0 && vq1) {
+@@ -980,11 +1011,12 @@
+         l_row0 += tl0;
+         l_row1 += tl1;
+
+-        cp_wait0();
+-        __syncthreads();
+-
+-        if (kt + BN < k_end) {
+-            load_kv_fp16_async(s_k, ck_h, kt + BN, min(BN, k_end - (kt + BN)));
++        if constexpr (!PAIR_MAX) {
++            cp_wait0();
++            __syncthreads();
++            if (kt + BN < k_end) {
++                load_kv_fp16_async(s_k, ck_h, kt + BN, min(BN, k_end - (kt + BN)));
++            }
+         }
+
+         uint32_t acc_o[16][2];
+@@ -997,7 +1029,7 @@
+ #pragma unroll
+             for (int j2 = 0; j2 < 8; ++j2) {
+                 uint32_t v[4];
+-                ldsm_x4_t(v, &s_v[vr][swiz(vr, j2 * 2 + v_ld_c_in)]);
++                ldsm_x4_t(v, &s_v[offset + vr][swiz(vr, j2 * 2 + v_ld_c_in)]);
+                 mma_f16_acc16_m16n8k16(acc_o[2 * j2 + 0], a0, a1, a2, a3, v[0], v[1]);
+                 mma_f16_acc16_m16n8k16(acc_o[2 * j2 + 1], a0, a1, a2, a3, v[2], v[3]);
+             }
+@@ -2313,6 +2345,54 @@
+
+ } // namespace detail
+
++// Per-workspace state, configured once on the owning device before any graph capture.
++struct S4Global {
++    static constexpr int smem = 96 * 1024;
++    bool requested = false, ready = false;
++    unsigned long long single = 0, segmented = 0, fallback = 0, unaligned = 0, wide = 0;
++
++    void init(const cudaDeviceProp& prop) {
++        const char* flag = std::getenv("GLIMMER_S4_GLOBAL");
++        requested = flag && std::strcmp(flag, "1") == 0;
++        if (!requested || prop.major != 12 || prop.minor != 0 ||
++            prop.sharedMemPerBlockOptin < smem || cudaPeekAtLastError() != cudaSuccess) return;
++        if (cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<false, true>,
++                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
++            cudaFuncSetAttribute(detail::k_flash_prefill_gqa16_tc_bm128<true, true>,
++                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
++            (void)cudaGetLastError();
++            return;
++        }
++        ready = true;
++    }
++};
++
++// Only the contiguous FP16 staging sites supply this descriptor. No device-to-host position copy.
++struct StagedGlobal {
++    S4Global* state = nullptr;
++    int pos = -1;
++    int limit = 0;
++
++    bool select(int T, int heads, int kv, int win, int first, int end, bool last,
++                bool seg, cudaStream_t stream) const {
++        if (!state || !state->requested) return false;
++        const bool aligned = T > 0 && (T & 127) == 0 && pos >= 0 && (pos & 63) == 0 &&
++                             first >= 0 && (first & 63) == 0 && end > first && (end & 63) == 0;
++        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++        if (!state->ready || !aligned || heads != 32 || kv != 2 || win != 0 ||
++            limit < T || pos > limit - T || end > pos + T || last != (end == pos + T) ||
++            cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
++            ++state->fallback;
++            if (!aligned) ++state->unaligned;
++            return false;
++        }
++        if (seg) ++state->segmented;
++        else ++state->single;
++        if (T == 2048) ++state->wide;
++        return true;
++    }
++};
++
+ // Raises the dynamic SMEM limit of the BM=128 kernels to 64 KiB (once); false when the device rejects it.
+ inline bool prefill_bm128_ready() {
+     static int state = 0; // 0=untried, 1=ok, -1=failed
+@@ -2334,7 +2414,8 @@
+     int kv_fmt,
+     const float* q, const void* cache_k, const void* cache_v, float* out,
+     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+-    int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream) {
++    int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream,
++    StagedGlobal staged = {}) {
+     if (sm_major < 8 || !q || !cache_k || !cache_v || !out || !d_pos) return false;
+     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+     if (!supports_kv_fmt(kv_fmt)) return false;
+@@ -2349,6 +2430,12 @@
+     if (use_bn64 && kv_fmt == kKvFp16 && T > 64) {
+         if (prefill_bm128_ready()) {
+             const dim3 grid128(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 127) / 128));
++            if (staged.select(T, n_head, n_kv, sw_win, 0, kv_cap, true, false, stream)) {
++                detail::k_flash_prefill_gqa16_tc_bm128<false, true><<<grid128, 256, S4Global::smem, stream>>>(
++                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale,
++                    nullptr, nullptr, 0, 0, true);
++                return cudaGetLastError() == cudaSuccess;
++            }
+             detail::k_flash_prefill_gqa16_tc_bm128<false><<<grid128, 256, 65536, stream>>>(
+                 q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale,
+                 nullptr, nullptr, 0, 0, true);
+@@ -2522,7 +2609,8 @@
+ inline bool launch_flash_prefill_gqa16_seg(
+     const float* q, const __half* seg_k, const __half* seg_v, float* out, float* st_m, float* st_l,
+     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+-    int seg_beg, int seg_end, bool seg_last, float scale, cudaStream_t stream) {
++    int seg_beg, int seg_end, bool seg_last, float scale, cudaStream_t stream,
++    StagedGlobal staged = {}) {
+     if (!q || !seg_k || !seg_v || !out || !st_m || !st_l || !d_pos) return false;
+     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+     if (seg_beg < 0 || (seg_beg & 63) != 0 || seg_end <= seg_beg || (!seg_last && (seg_end & 63) != 0)) return false;
+@@ -2530,6 +2618,11 @@
+         (reinterpret_cast<uintptr_t>(out) & 7u) != 0u) return false;
+     if (!prefill_bm128_ready()) return false;
+     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 127) / 128));
++    if (staged.select(T, n_head, n_kv, 0, seg_beg, seg_end, seg_last, true, stream)) {
++        detail::k_flash_prefill_gqa16_tc_bm128<true, true><<<grid, 256, S4Global::smem, stream>>>(
++            q, seg_k, seg_v, out, d_pos, T, n_head, n_kv, 0, 0, scale, st_m, st_l, seg_beg, seg_end, seg_last);
++        return cudaGetLastError() == cudaSuccess;
++    }
+     detail::k_flash_prefill_gqa16_tc_bm128<true><<<grid, 256, 65536, stream>>>(
+         q, seg_k, seg_v, out, d_pos, T, n_head, n_kv, 0, 0, scale, st_m, st_l, seg_beg, seg_end, seg_last);
+     return cudaGetLastError() == cudaSuccess;

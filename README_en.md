@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0009)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0010)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -111,9 +111,10 @@ muse-strata-vram16gb-blackwell/
 4. **`0004-ssd-persistent-disk-cache.patch`** — Automatic & explicit `.glmkv` SSD persistent KV prompt cache (`glimmer_disk_cache.hpp`, `--disk-cache-dir`, `--disk-cache-max-mib`, `--disk-cache-min-tokens`, `save_session_file`/`restore_session_file`) for C1 solo mode.
 5. **`0005-muse-tool-markup-retry.patch`** — `MuseOutputParser` inline tool-markup retry support in `terminal/serve` (25/25 unit tests passing).
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — Fixes 135K Suffix history silent freeze (`kGenReserve = 16384` + safe sliding-window compaction), overlaps CPU SAM construction asynchronously with GPU prefill, adds DFlash-2 cooperative Wide-32/64 promotion gating & miss cooldown, and separates `suffix_offered`/`suffix_accepted` stats.
-9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
-8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
 7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Adds asymmetric Global KV format `--kv nvfp4_v2` (`K=NVFP4` 144 B/tok + `V=asymmetric 2-bit block-128` 72 B/tok = 216 B/layer/tok, saving `-0.914 GiB` at 1M across FlashAttention, Split-K TC, Paged Decode, and `.glmkv` SSD disk cache) plus `>512K`-only workspace caps (`chunk=512`, `solo_logit_cap=32`, `tile_deq_pool=32 MiB`, total `-1.15 GiB` at 1M with zero impact on `<=512K`).
+8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
+9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
+10. **`0010-glimmer-s4-global-pair-max.patch`** — Set `GLIMMER_S4_GLOBAL=1` before launch to double-buffer K/V and reduce FP16 score maxima in SM120 Global Attention. Disabled by default. Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
 
 ### `patches/llama.cpp/`
 1. **`0001-swa-kv-cache-type.patch`** — Adds `--cache-type-k-swa` and `--cache-type-v-swa` to decouple Sliding Window Attention (SWA) KV quantization from Global Attention KV quantization (e.g., SWA `q8_0` + Global `q4_0`).
