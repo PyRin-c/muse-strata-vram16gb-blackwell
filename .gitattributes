@@ -1,0 +1,3 @@
+# Preserve patch hunks verbatim. Strata's HIP source uses CRLF alongside LF files.
+/patches/strata/*.patch -text
+/patches/strata/0004-ssd-persistent-disk-cache.patch whitespace=cr-at-eol
