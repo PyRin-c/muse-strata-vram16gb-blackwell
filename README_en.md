@@ -16,6 +16,8 @@ Two ready-to-use root launchers are provided for both Windows and Linux — **1M
 
 - **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (recommended)
 - **`serve_512k`** (`524,288`): 512K context with extra free VRAM headroom for desktop multitasking
+- **Shared Defaults (All ON out of the box)**: **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, `prefill-chunk = 1024`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
+- **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
 
@@ -29,13 +31,15 @@ cd muse-strata-vram16gb-blackwell
 # .\serve_512k.ps1 -Build -Download  # 512K context
 ```
 
-Subsequent launches (once built and downloaded):
+Subsequent launches (once built and downloaded) and shutdown:
 
 ```powershell
-.\serve_1m.ps1                       # Full 1M launch
+.\serve_1m.ps1                       # Full 1M launch (SSD persistent cache & xhigh ON by default)
 .\serve_512k.ps1                     # 512K launch
-# Optional: enable SSD persistent KV cache / custom port / 256K llama.cpp engine
-.\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+.\stop_server.ps1                    # Gracefully stop only this repo's server & free VRAM
+
+# Optional overrides: disable SSD cache / adjust effort / 256K llama.cpp engine
+.\serve_1m.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
 .\serve_1m.ps1 -Engine llama -Ctx 262144
 ```
 
@@ -45,9 +49,10 @@ Subsequent launches (once built and downloaded):
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve_1m.sh ./serve_512k.sh
+chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
 ./serve_1m.sh --build --download      # Full 1M context
 # ./serve_512k.sh --build --download  # 512K context
+# ./stop_server.sh                    # Gracefully stop only this repo's server & free VRAM
 ```
 
 ---
@@ -72,8 +77,10 @@ Measured on Windows 11 x64, RTX 5080 16 GB, Meta DFlash-2 (`Q4_K`, `--host-selec
 muse-strata-vram16gb-blackwell/
 ├── serve_1m.ps1         # Windows 1M (1,048,576) full-kit launcher
 ├── serve_512k.ps1       # Windows 512K (524,288) full-kit launcher
+├── stop_server.ps1      # Windows graceful stop script (repo-scoped, frees VRAM)
 ├── serve_1m.sh          # Linux 1M (1,048,576) full-kit launcher
 ├── serve_512k.sh        # Linux 512K (524,288) full-kit launcher
+├── stop_server.sh       # Linux graceful stop script (repo-scoped, frees VRAM)
 ├── vendor/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)

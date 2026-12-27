@@ -16,6 +16,8 @@
 
 - **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（推奨）
 - **`serve_512k`** (`524,288`): 512K コンテキスト・他アプリ併用向けに VRAM 余力を広く確保
+- **共通デフォルト設定**: **SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・`prefill-chunk = 1024`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
+- **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
 
@@ -29,13 +31,15 @@ cd muse-strata-vram16gb-blackwell
 # .\serve_512k.ps1 -Build -Download  # 512K コンテキストで起動
 ```
 
-2 回目以降の起動（ビルド・ダウンロード済みの場合）：
+2 回目以降の起動（ビルド・ダウンロード済みの場合）と停止：
 
 ```powershell
-.\serve_1m.ps1                       # フル 1M 起動
+.\serve_1m.ps1                       # フル 1M 起動（SSD 永続キャッシュ・xhigh 等すべて既定 ON）
 .\serve_512k.ps1                     # 512K 省メモリ起動
-# オプション例: SSD 永続 KV キャッシュ有効化 / ポート変更 / 256K llama.cpp モード
-.\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+.\stop_server.ps1                    # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
+
+# オプション例: SSD キャッシュ無効化 / 推論エフォート変更 / 256K llama.cpp モード
+.\serve_1m.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
 .\serve_1m.ps1 -Engine llama -Ctx 262144
 ```
 
@@ -45,9 +49,10 @@ cd muse-strata-vram16gb-blackwell
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve_1m.sh ./serve_512k.sh
+chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
 ./serve_1m.sh --build --download      # 1M コンテキストで起動
 # ./serve_512k.sh --build --download  # 512K コンテキストで起動
+# ./stop_server.sh                    # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
 ```
 
 ---
@@ -72,8 +77,10 @@ chmod +x ./serve_1m.sh ./serve_512k.sh
 muse-strata-vram16gb-blackwell/
 ├── serve_1m.ps1         # Windows 1M (1,048,576) フルキット起動スクリプト
 ├── serve_512k.ps1       # Windows 512K (524,288) フルキット起動スクリプト
+├── stop_server.ps1      # Windows 安全停止スクリプト（当リポ専用・VRAM 解放）
 ├── serve_1m.sh          # Linux 1M (1,048,576) フルキット起動スクリプト
 ├── serve_512k.sh        # Linux 512K (524,288) フルキット起動スクリプト
+├── stop_server.sh       # Linux 安全停止スクリプト（当リポ専用・VRAM 解放）
 ├── vendor/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)

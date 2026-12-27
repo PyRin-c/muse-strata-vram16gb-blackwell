@@ -7,7 +7,7 @@
 .EXAMPLE
     .\serve_1m.ps1 -Build -Download
     .\serve_1m.ps1
-    .\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+    .\serve_1m.ps1 -NoDiskCache -Port 8080
 #>
 $ErrorActionPreference = "Stop"
 $Core = Join-Path $PSScriptRoot "scripts\serve_core.ps1"

@@ -11,7 +11,7 @@
 # Examples:
 #   ./serve_1m.sh --build --download
 #   ./serve_512k.sh --build --download
-#   ./serve_1m.sh --disk-cache-dir ./kv_cache --port 8080
+#   ./serve_1m.sh --no-disk-cache --port 8080
 #   ./serve_1m.sh --engine llama --ctx 262144
 
 set -euo pipefail
@@ -36,15 +36,18 @@ PORT="8080"
 CTX="0"
 PREFILL_CHUNK="1024"
 PARALLEL="1"
-REASONING_EFFORT="low"
+REASONING_EFFORT="xhigh"
 DISK_CACHE_DIR=""
 DISK_CACHE_MAX_MIB="10240"
 DISK_CACHE_MIN_TOKENS="1024"
+CACHE_RETENTION_DAYS="7"
+RAM_CACHE_MIB="16384"
 CUDA_ARCHS=""
 PYTHON_EXE=""
 
 DO_BUILD=0
 DO_DOWNLOAD=0
+NO_DISK_CACHE=0
 NO_VISION=0
 NO_DRAFT=0
 NO_SUFFIX=0
@@ -69,10 +72,13 @@ Options:
   --ctx N                      Context length (default: 1048576 strata / 262144 llama)
   --prefill-chunk N            Strata prefill chunk size (default: 1024)
   --parallel N                 Concurrent slots (default: 1)
-  --effort low|medium|high|xhigh  Default reasoning effort (default: low)
-  --disk-cache-dir DIR         Enable SSD persistent KV cache directory
-  --disk-cache-max-mib N       Max SSD cache size in MiB (default: 10240)
+  --effort low|medium|high|xhigh  Default reasoning effort (default: xhigh)
+  --disk-cache-dir DIR         SSD persistent KV cache dir (default: ./kv_cache, ON by default)
+  --disk-cache-max-mib N       Max SSD cache size in MiB (default: 10240; 0 disables)
   --disk-cache-min-tokens N    Min prompt tokens to cache on SSD (default: 1024)
+  --cache-retention-days N     Auto-purge SSD cache files older than N days (default: 7; 0 disables)
+  --ram-cache-mib N            llama.cpp RAM prompt cache MiB (default: 16384)
+  --no-disk-cache              Disable SSD persistent KV cache
   --cuda-archs ARCH            CUDA architecture (default: 120a strata / 120 llama)
   --python PATH                Explicit Python 3.10+ interpreter for Strata HTTP server
   --no-vision                  Disable Vision encoder
@@ -103,6 +109,9 @@ while [[ $# -gt 0 ]]; do
     --disk-cache-dir)        DISK_CACHE_DIR="$2"; shift 2 ;;
     --disk-cache-max-mib)    DISK_CACHE_MAX_MIB="$2"; shift 2 ;;
     --disk-cache-min-tokens) DISK_CACHE_MIN_TOKENS="$2"; shift 2 ;;
+    --cache-retention-days)  CACHE_RETENTION_DAYS="$2"; shift 2 ;;
+    --ram-cache-mib)         RAM_CACHE_MIB="$2"; shift 2 ;;
+    --no-disk-cache)         NO_DISK_CACHE=1; shift ;;
     --cuda-archs)            CUDA_ARCHS="$2"; shift 2 ;;
     --python)                PYTHON_EXE="$2"; shift 2 ;;
     --no-vision)             NO_VISION=1; shift ;;
@@ -338,9 +347,34 @@ elif [[ "${NO_DRAFT}" -eq 0 ]]; then
 fi
 
 RESOLVED_DISK_CACHE=""
-if [[ -n "${DISK_CACHE_DIR}" ]]; then
-  RESOLVED_DISK_CACHE="$(resolve_abs "${DISK_CACHE_DIR}")"
-  [[ "${DRY_RUN}" -eq 0 ]] && mkdir -p "${RESOLVED_DISK_CACHE}"
+if [[ "${NO_DISK_CACHE}" -eq 0 && "${DISK_CACHE_MAX_MIB}" -gt 0 ]]; then
+  if [[ -n "${DISK_CACHE_DIR}" ]]; then
+    RESOLVED_DISK_CACHE="$(resolve_abs "${DISK_CACHE_DIR}")"
+  else
+    RESOLVED_DISK_CACHE="${SCRIPT_DIR}/kv_cache"
+  fi
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    mkdir -p "${RESOLVED_DISK_CACHE}"
+    if [[ "${CACHE_RETENTION_DAYS}" -gt 0 ]]; then
+      if [[ "${ENGINE}" == "strata" ]]; then
+        find "${RESOLVED_DISK_CACHE}" -maxdepth 1 -type f \( -name 'glmkv_*.glmkv' -o -name 'glmkv_*.tmp' \) -mtime +"${CACHE_RETENTION_DAYS}" -delete 2>/dev/null || true
+      else
+        find "${RESOLVED_DISK_CACHE}" -maxdepth 1 -type f \( -name '*.bin' -o -name '*.cache' \) -mtime +"${CACHE_RETENTION_DAYS}" -delete 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+
+if [[ "${CTX}" -ge 1048576 ]]; then
+  CTX_LABEL="1M"
+elif [[ "${CTX}" -ge 524288 ]]; then
+  CTX_LABEL="512K"
+elif [[ "${CTX}" -ge 262144 ]]; then
+  CTX_LABEL="256K"
+elif [[ "${CTX}" -ge 131072 ]]; then
+  CTX_LABEL="128K"
+else
+  CTX_LABEL="${CTX}"
 fi
 
 # ==============================================================================
@@ -389,12 +423,17 @@ if [[ "${ENGINE}" == "strata" ]]; then
   MODEL_ALIAS="$(basename "${RESOLVED_MODEL}" .gguf)"
 
   echo "========================================================================"
-  echo " muse-strata-vram16gb-blackwell :: Strata 1M Full-Kit Server (Linux)"
+  echo " muse-strata-vram16gb-blackwell :: Strata ${CTX_LABEL} Full-Kit Server (Linux)"
   echo "  Endpoint : http://${HOST_ADDR}:${PORT}/v1  (Web Chat: http://${HOST_ADDR}:${PORT}/)"
-  echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, chunk=${PREFILL_CHUNK})"
+  echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, chunk=${PREFILL_CHUNK}, effort=${REASONING_EFFORT})"
   echo "  DFlash-2 : $([[ "${HAS_DRAFT}" -eq 1 ]] && basename "${RESOLVED_DRAFT}" || echo OFF)"
   echo "  Vision   : $([[ "${HAS_VISION}" -eq 1 ]] && echo "$(basename "${RESOLVED_MMPROJ}") (CPU, 0 VRAM)" || echo OFF)"
-  echo "  SSD Cache: $([[ -n "${RESOLVED_DISK_CACHE}" ]] && echo "${RESOLVED_DISK_CACHE} (${DISK_CACHE_MAX_MIB} MiB)" || echo OFF)"
+  if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then
+    RET_TEXT="$([[ "${CACHE_RETENTION_DAYS}" -gt 0 ]] && echo "${CACHE_RETENTION_DAYS}d auto-purge" || echo "no expiry")"
+    echo "  SSD Cache: ${RESOLVED_DISK_CACHE} (${DISK_CACHE_MAX_MIB} MiB, min=${DISK_CACHE_MIN_TOKENS} tok, ${RET_TEXT})"
+  else
+    echo "  SSD Cache: OFF"
+  fi
   echo "========================================================================"
 
   if [[ "${DRY_RUN}" -eq 0 ]]; then
@@ -463,6 +502,7 @@ LLAMA_ARGS=(
   --cache-type-v q4_0
   --cache-type-k-swa q8_0
   --cache-type-v-swa q8_0
+  --cache-ram "${RAM_CACHE_MIB}"
   --jinja
   --temp 1.0
   --top-p 0.95

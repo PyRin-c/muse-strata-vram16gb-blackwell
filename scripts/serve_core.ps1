@@ -10,7 +10,8 @@
 .EXAMPLE
     .\serve_1m.ps1 -Build -Download
     .\serve_512k.ps1 -Build -Download
-    .\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+    .\serve_1m.ps1
+    .\serve_1m.ps1 -NoDiskCache -Port 8080
     .\serve_1m.ps1 -Engine llama -Ctx 262144
     .\serve_1m.ps1 -NoDraft
 #>
@@ -31,11 +32,13 @@ param(
     [int]$Parallel = 1,
 
     [ValidateSet("low", "medium", "high", "xhigh")]
-    [string]$ReasoningEffort = "low",
+    [string]$ReasoningEffort = "xhigh",
 
     [string]$DiskCacheDir = "",
     [int]$DiskCacheMaxMiB = 10240,
     [int]$DiskCacheMinTokens = 1024,
+    [int]$CacheRetentionDays = 7,
+    [int]$RamCacheMiB = 16384,
 
     [string]$CudaArchs = "",
     [string]$CudaRoot = "",
@@ -44,6 +47,7 @@ param(
     [switch]$Build,
     [switch]$Portable,
     [switch]$Download,
+    [switch]$NoDiskCache,
     [switch]$NoVision,
     [switch]$NoDraft,
     [switch]$NoSuffix,
@@ -232,13 +236,30 @@ if (-not $NoDraft -and -not $HasDraft) {
     Write-Host "[warn] DFlash-2 drafter not found at $ResolvedDraft; starting without speculative decoding (run with -Download to fetch)." -ForegroundColor Yellow
 }
 
+$UseDiskCache = (-not $NoDiskCache) -and ($DiskCacheMaxMiB -gt 0)
 $ResolvedDiskCache = ""
-if ($DiskCacheDir) {
-    $ResolvedDiskCache = Resolve-AbsPath $DiskCacheDir
+if ($UseDiskCache) {
+    $ResolvedDiskCache = if ($DiskCacheDir) { Resolve-AbsPath $DiskCacheDir } else { Join-Path $RepoRoot "kv_cache" }
     if (-not $DryRun) {
         New-Item -ItemType Directory -Force -Path $ResolvedDiskCache | Out-Null
+        if ($CacheRetentionDays -gt 0) {
+            $Cutoff = (Get-Date).AddDays(-$CacheRetentionDays)
+            if ($Engine -eq "strata") {
+                $Expired = @(Get-ChildItem -Path $ResolvedDiskCache -File -ErrorAction SilentlyContinue |
+                    Where-Object { ($_.Name -like "glmkv_*") -and ($_.Extension -in @(".glmkv", ".tmp")) -and ($_.LastWriteTime -lt $Cutoff) })
+            } else {
+                $Expired = @(Get-ChildItem -Path $ResolvedDiskCache -File -ErrorAction SilentlyContinue |
+                    Where-Object { ($_.Extension -in @(".bin", ".cache")) -and ($_.LastWriteTime -lt $Cutoff) })
+            }
+            if ($Expired.Count -gt 0) {
+                $Expired | Remove-Item -Force -ErrorAction SilentlyContinue
+                Write-Host "[cache] Cleaned $($Expired.Count) expired SSD KV cache file(s) older than $CacheRetentionDays days." -ForegroundColor DarkYellow
+            }
+        }
     }
 }
+
+$CtxLabel = if ($Ctx -ge 1048576) { "1M" } elseif ($Ctx -ge 524288) { "512K" } elseif ($Ctx -ge 262144) { "256K" } elseif ($Ctx -ge 131072) { "128K" } else { "$Ctx" }
 
 # ==============================================================================
 # Engine: Strata (Blackwell 1M 13/13 GPU Zero-Spill)
@@ -325,12 +346,15 @@ if ($Engine -eq "strata") {
 
     $draftLabel  = if ($HasDraft)  { Split-Path -Leaf $ResolvedDraft }  else { "OFF" }
     $visionLabel = if ($HasVision) { "$(Split-Path -Leaf $ResolvedMmproj) (CPU, 0 VRAM)" } else { "OFF" }
-    $cacheLabel  = if ($ResolvedDiskCache) { "$ResolvedDiskCache (${DiskCacheMaxMiB} MiB)" } else { "OFF" }
+    $cacheLabel  = if ($ResolvedDiskCache) {
+        $retText = if ($CacheRetentionDays -gt 0) { "${CacheRetentionDays}d auto-purge" } else { "no expiry" }
+        "$ResolvedDiskCache (${DiskCacheMaxMiB} MiB, min=${DiskCacheMinTokens} tok, $retText)"
+    } else { "OFF" }
 
     Write-Host "========================================================================" -ForegroundColor DarkCyan
-    Write-Host " muse-strata-vram16gb-blackwell :: Strata 1M Full-Kit Server (Windows)" -ForegroundColor Cyan
+    Write-Host " muse-strata-vram16gb-blackwell :: Strata $CtxLabel Full-Kit Server (Windows)" -ForegroundColor Cyan
     Write-Host "  Endpoint : http://${HostAddr}:${Port}/v1  (Web Chat: http://${HostAddr}:${Port}/)" -ForegroundColor White
-    Write-Host "  Model    : $(Split-Path -Leaf $ResolvedModel) (ctx=$Ctx, chunk=$PrefillChunk, suffix=$(if ($NoSuffix) {'0'} else {'1'}))" -ForegroundColor White
+    Write-Host "  Model    : $(Split-Path -Leaf $ResolvedModel) (ctx=$Ctx, chunk=$PrefillChunk, suffix=$(if ($NoSuffix) {'0'} else {'1'}), effort=$ReasoningEffort)" -ForegroundColor White
     Write-Host "  DFlash-2 : $draftLabel" -ForegroundColor White
     Write-Host "  Vision   : $visionLabel" -ForegroundColor White
     Write-Host "  SSD Cache: $cacheLabel" -ForegroundColor White
@@ -382,6 +406,7 @@ $LlamaArgs = @(
     "--cache-type-v", "q4_0",
     "--cache-type-k-swa", "q8_0",
     "--cache-type-v-swa", "q8_0",
+    "--cache-ram", "$RamCacheMiB",
     "--jinja",
     "--temp", "1.0",
     "--top-p", "0.95",
