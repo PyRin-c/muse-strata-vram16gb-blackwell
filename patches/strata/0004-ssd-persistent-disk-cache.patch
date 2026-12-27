@@ -1,0 +1,1432 @@
+diff --git a/engine/src/glimmer/glimmer_disk_cache.hpp b/engine/src/glimmer/glimmer_disk_cache.hpp
+new file mode 100644
+index 000000000..e56bb85c1
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_disk_cache.hpp
+@@ -0,0 +1,547 @@
++#pragma once
++// engine/src/glimmer/glimmer_disk_cache.hpp - Automatic & explicit SSD persistent KV cache for strata-glimmer (C1 solo).
++//
++// Features:
++//   - Binary snapshot format (.glmkv) with strict model/draft/KV-format fingerprinting + end-of-file footer magic.
++//   - Atomic writes (write PID-scoped temp -> flush -> rename replace) with symlink rejection.
++//   - Startup directory scan loads only auto-cache headers (`glmkv_*.glmkv`) + prompt token IDs (~512 KiB per 128K entry).
++//   - Automatic prefix matching respects SWA ring-window and DFlash ring-window validity invariants.
++//   - Safe superseding (only replaces an exact prefix when the new snapshot still covers its ring floors) + LRU size cap.
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#ifdef _WIN32
++#include <process.h>
++#else
++#include <unistd.h>
++#endif
++
++namespace strata::glimmer {
++
++inline constexpr uint64_t kDiskKvMagic       = 0x31564B4D4C475453ULL; // "STGLMKV1"
++inline constexpr uint64_t kDiskKvFooterMagic = 0x31444E45564B4D47ULL; // "GMKVEND1"
++inline constexpr uint32_t kDiskKvVersion     = 1u;
++inline constexpr uint32_t kDiskKvFlagDraft   = 1u << 0;
++
++struct DiskKvHeader {
++    uint64_t magic = kDiskKvMagic;
++    uint32_t version = kDiskKvVersion;
++    uint32_t flags = 0;
++    uint64_t model_fingerprint = 0;
++    uint64_t draft_fingerprint = 0;
++    int32_t  n_layers = 0;
++    int32_t  n_global_layers = 0;
++    int32_t  n_swa_layers = 0;
++    int32_t  global_kv_mode = 0;
++    int32_t  swa_kv_mode = 0;
++    int32_t  target_sw_win = 0;
++    int32_t  target_swa_alloc_cap = 0;
++    int32_t  target_swa_ring_cap = 0;
++    int32_t  draft_layers = 0;
++    int32_t  draft_sw_win = 0;
++    int32_t  draft_kv_alloc_cap = 0;
++    int32_t  draft_kv_ring_cap = 0;
++    uint64_t global_row_bytes = 0;
++    uint64_t swa_row_bytes = 0;
++    uint64_t draft_row_bytes = 0;
++    int32_t  n_tokens = 0;
++    int32_t  swa_saved_rows = 0;
++    int32_t  draft_saved_rows = 0;
++    int32_t  reserved0 = 0;
++    int64_t  target_swa_oldest = 0;
++    int64_t  draft_kv_oldest = 0;
++    int64_t  draft_kv_valid_from = 0;
++    uint64_t prompt_hash = 0;
++    uint64_t payload_bytes = 0;
++};
++
++static_assert(sizeof(DiskKvHeader) == 160, "DiskKvHeader layout size check");
++
++inline std::filesystem::path disk_kv_path_from_utf8(std::string_view s) {
++    return std::filesystem::path(
++        std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
++}
++
++inline std::string disk_kv_path_to_utf8(const std::filesystem::path& p) {
++    const auto u8 = p.u8string();
++    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
++}
++
++inline bool disk_kv_is_symlink(const std::filesystem::path& p) noexcept {
++    std::error_code ec;
++    const auto st = std::filesystem::symlink_status(p, ec);
++    return !ec && std::filesystem::is_symlink(st);
++}
++
++inline uint64_t disk_kv_current_pid() noexcept {
++#ifdef _WIN32
++    return static_cast<uint64_t>(_getpid());
++#else
++    return static_cast<uint64_t>(getpid());
++#endif
++}
++
++inline std::filesystem::path disk_kv_make_tmp_path(const std::filesystem::path& dst_path) {
++    const auto ts = std::chrono::duration_cast<std::chrono::microseconds>(
++                        std::chrono::steady_clock::now().time_since_epoch())
++                        .count();
++    char suffix[64];
++    std::snprintf(suffix, sizeof(suffix), ".%llu.%lld.tmp",
++                  static_cast<unsigned long long>(disk_kv_current_pid()),
++                  static_cast<long long>(ts));
++    std::filesystem::path tmp = dst_path;
++    tmp += suffix;
++    return tmp;
++}
++
++inline uint64_t disk_kv_fnv1a_bytes(const void* data, size_t n, uint64_t seed = 14695981039346656037ULL) noexcept {
++    const auto* p = static_cast<const uint8_t*>(data);
++    uint64_t h = seed;
++    for (size_t i = 0; i < n; ++i) {
++        h ^= static_cast<uint64_t>(p[i]);
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++inline uint64_t disk_kv_fnv1a_u64(uint64_t h, uint64_t v) noexcept {
++    return disk_kv_fnv1a_bytes(&v, sizeof(v), h);
++}
++
++inline uint64_t disk_kv_fnv1a_tokens(const int32_t* toks, size_t count) noexcept {
++    return disk_kv_fnv1a_bytes(toks, count * sizeof(int32_t));
++}
++
++inline uint64_t disk_kv_expected_payload_bytes(const DiskKvHeader& h) noexcept {
++    const uint64_t global_b = static_cast<uint64_t>(std::max(0, h.n_global_layers)) * 2ULL *
++                              static_cast<uint64_t>(std::max(0, h.n_tokens)) * h.global_row_bytes;
++    const uint64_t swa_b    = static_cast<uint64_t>(std::max(0, h.n_swa_layers)) * 2ULL *
++                              static_cast<uint64_t>(std::max(0, h.swa_saved_rows)) * h.swa_row_bytes;
++    const uint64_t draft_b  = (h.flags & kDiskKvFlagDraft)
++                                  ? (static_cast<uint64_t>(std::max(0, h.draft_layers)) * 2ULL *
++                                     static_cast<uint64_t>(std::max(0, h.draft_saved_rows)) * h.draft_row_bytes)
++                                  : 0ULL;
++    return global_b + swa_b + draft_b;
++}
++
++inline uint64_t disk_kv_expected_file_bytes(const DiskKvHeader& h) noexcept {
++    return static_cast<uint64_t>(sizeof(DiskKvHeader)) +
++           static_cast<uint64_t>(std::max(0, h.n_tokens)) * sizeof(int32_t) +
++           h.payload_bytes +
++           static_cast<uint64_t>(sizeof(uint64_t));
++}
++
++inline bool disk_kv_headers_compatible(const DiskKvHeader& file_hdr, const DiskKvHeader& cur_tmpl,
++                                       int max_ctx, std::string& reason) {
++    if (file_hdr.magic != kDiskKvMagic) {
++        reason = "invalid session file magic";
++        return false;
++    }
++    if (file_hdr.version != kDiskKvVersion) {
++        reason = "unsupported session file version";
++        return false;
++    }
++    if (file_hdr.model_fingerprint != cur_tmpl.model_fingerprint) {
++        reason = "session file belongs to a different model";
++        return false;
++    }
++    if (file_hdr.flags != cur_tmpl.flags || file_hdr.draft_fingerprint != cur_tmpl.draft_fingerprint) {
++        reason = "session file draft configuration does not match current engine";
++        return false;
++    }
++    if (file_hdr.n_layers != cur_tmpl.n_layers ||
++        file_hdr.n_global_layers != cur_tmpl.n_global_layers ||
++        file_hdr.n_swa_layers != cur_tmpl.n_swa_layers ||
++        file_hdr.global_kv_mode != cur_tmpl.global_kv_mode ||
++        file_hdr.swa_kv_mode != cur_tmpl.swa_kv_mode ||
++        file_hdr.global_row_bytes != cur_tmpl.global_row_bytes ||
++        file_hdr.swa_row_bytes != cur_tmpl.swa_row_bytes ||
++        file_hdr.target_sw_win != cur_tmpl.target_sw_win ||
++        file_hdr.target_swa_alloc_cap != cur_tmpl.target_swa_alloc_cap ||
++        file_hdr.target_swa_ring_cap != cur_tmpl.target_swa_ring_cap) {
++        reason = "session file KV layout does not match current engine";
++        return false;
++    }
++    if ((file_hdr.flags & kDiskKvFlagDraft) != 0) {
++        if (file_hdr.draft_layers != cur_tmpl.draft_layers ||
++            file_hdr.draft_sw_win != cur_tmpl.draft_sw_win ||
++            file_hdr.draft_kv_alloc_cap != cur_tmpl.draft_kv_alloc_cap ||
++            file_hdr.draft_kv_ring_cap != cur_tmpl.draft_kv_ring_cap ||
++            file_hdr.draft_row_bytes != cur_tmpl.draft_row_bytes) {
++            reason = "session file DFlash KV layout does not match current engine";
++            return false;
++        }
++    }
++    if (file_hdr.n_tokens <= 0 || file_hdr.n_tokens > max_ctx) {
++        reason = "session file token count exceeds current context capacity";
++        return false;
++    }
++    const int expected_swa = std::min(file_hdr.n_tokens, file_hdr.target_swa_alloc_cap);
++    const int expected_df  = (file_hdr.flags & kDiskKvFlagDraft)
++                                 ? std::min(file_hdr.n_tokens, file_hdr.draft_kv_alloc_cap)
++                                 : 0;
++    if (file_hdr.swa_saved_rows != expected_swa || file_hdr.draft_saved_rows != expected_df) {
++        reason = "session file ring row count mismatch";
++        return false;
++    }
++    // Validate ring eviction floor metadata to prevent corrupt headers from attending to wrapped ring slots.
++    const int64_t min_swa_oldest = (file_hdr.target_swa_ring_cap > 0)
++                                       ? std::max<int64_t>(0, static_cast<int64_t>(file_hdr.n_tokens) - file_hdr.target_swa_ring_cap)
++                                       : 0;
++    if (file_hdr.target_swa_oldest < min_swa_oldest || file_hdr.target_swa_oldest > file_hdr.n_tokens) {
++        reason = "session file SWA ring floor metadata out of range";
++        return false;
++    }
++    if ((file_hdr.flags & kDiskKvFlagDraft) != 0) {
++        const int64_t min_df_oldest = (file_hdr.draft_kv_ring_cap > 0)
++                                          ? std::max<int64_t>(0, static_cast<int64_t>(file_hdr.n_tokens) - file_hdr.draft_kv_ring_cap)
++                                          : 0;
++        if (file_hdr.draft_kv_oldest < min_df_oldest || file_hdr.draft_kv_oldest > file_hdr.n_tokens ||
++            file_hdr.draft_kv_valid_from < 0 || file_hdr.draft_kv_valid_from > file_hdr.n_tokens) {
++            reason = "session file DFlash ring metadata out of range";
++            return false;
++        }
++    }
++    if (file_hdr.payload_bytes != disk_kv_expected_payload_bytes(file_hdr)) {
++        reason = "session file payload size mismatch";
++        return false;
++    }
++    return true;
++}
++
++inline bool disk_kv_atomic_replace(const std::filesystem::path& tmp_path,
++                                   const std::filesystem::path& dst_path,
++                                   std::string& err) {
++    // Reject symlink destinations before replacing.
++    if (disk_kv_is_symlink(dst_path)) {
++        err = "refusing to overwrite symbolic link destination";
++        return false;
++    }
++    std::error_code ec;
++    // C++17/20 std::filesystem::rename atomically replaces dst_path on both POSIX and Windows (MoveFileExW).
++    for (int attempt = 0; attempt < 4; ++attempt) {
++        ec.clear();
++        std::filesystem::rename(tmp_path, dst_path, ec);
++        if (!ec) return true;
++#ifdef _WIN32
++        std::this_thread::sleep_for(std::chrono::milliseconds(15 * (attempt + 1)));
++#else
++        break;
++#endif
++    }
++    err = "failed to rename temporary cache file: " + ec.message();
++    return false;
++}
++
++struct DiskKvEntry {
++    std::filesystem::path path;
++    std::vector<int32_t> tokens;
++    int64_t target_swa_oldest = 0;
++    int64_t draft_kv_oldest = 0;
++    int64_t draft_kv_valid_from = 0;
++    uint64_t prompt_hash = 0;
++    uint64_t file_bytes = 0;
++    int64_t last_used_ms = 0; // Unix epoch milliseconds (system_clock) — never overflows int64_t
++};
++
++class DiskKvCacheManager {
++public:
++    bool enabled() const noexcept { return enabled_; }
++    const std::filesystem::path& dir() const noexcept { return dir_; }
++    uint64_t max_bytes() const noexcept { return max_bytes_; }
++    int min_tokens() const noexcept { return min_tokens_; }
++    size_t entry_count() const noexcept { return entries_.size(); }
++
++    uint64_t total_bytes() const noexcept {
++        uint64_t s = 0;
++        for (const auto& e : entries_) s += e.file_bytes;
++        return s;
++    }
++
++    static int64_t now_ms() noexcept {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++                   std::chrono::system_clock::now().time_since_epoch())
++            .count();
++    }
++
++    static int64_t file_time_to_unix_ms(std::filesystem::file_time_type ft) noexcept {
++        try {
++            const auto sys_tp = std::chrono::clock_cast<std::chrono::system_clock>(ft);
++            return std::chrono::duration_cast<std::chrono::milliseconds>(
++                       sys_tp.time_since_epoch())
++                .count();
++        } catch (...) {
++            return now_ms();
++        }
++    }
++
++    bool init(const std::string& cache_dir_utf8, int max_mib, int min_toks,
++              const DiskKvHeader& tmpl, int max_ctx, int vocab_size) {
++        entries_.clear();
++        enabled_ = false;
++        if (cache_dir_utf8.empty() || max_mib <= 0) return false;
++
++        dir_ = disk_kv_path_from_utf8(cache_dir_utf8);
++        max_bytes_ = static_cast<uint64_t>(max_mib) * 1024ULL * 1024ULL;
++        min_tokens_ = std::max(1, min_toks);
++        target_sw_win_ = tmpl.target_sw_win;
++        target_swa_ring_cap_ = tmpl.target_swa_ring_cap;
++        has_draft_ = (tmpl.flags & kDiskKvFlagDraft) != 0;
++        draft_sw_win_ = tmpl.draft_sw_win;
++
++        std::error_code ec;
++        std::filesystem::create_directories(dir_, ec);
++        if (ec) {
++            std::fprintf(stderr, "[glimmer] disk-cache: failed to create dir %s: %s\n",
++                         cache_dir_utf8.c_str(), ec.message().c_str());
++            return false;
++        }
++
++        // Only manage auto-cache files (`glmkv_*.glmkv` and stale `glmkv_*.tmp`). Never touch user files.
++        for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
++            if (ec) break;
++            if (de.is_symlink(ec) || ec) continue;
++            if (!de.is_regular_file(ec) || ec) continue;
++            const auto p = de.path();
++            const std::string fname = disk_kv_path_to_utf8(p.filename());
++            if (fname.rfind("glmkv_", 0) != 0) continue;
++
++            if (fname.size() >= 4 && fname.compare(fname.size() - 4, 4, ".tmp") == 0) {
++                std::error_code rec;
++                std::filesystem::remove(p, rec);
++                continue;
++            }
++            if (fname.size() < 6 || fname.compare(fname.size() - 6, 6, ".glmkv") != 0) continue;
++
++            std::ifstream f(p, std::ios::binary);
++            if (!f) continue;
++            DiskKvHeader hdr{};
++            f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
++            if (!f) continue;
++
++            std::string why;
++            if (!disk_kv_headers_compatible(hdr, tmpl, max_ctx, why)) continue;
++
++            const uint64_t fsz = de.file_size(ec);
++            if (ec || fsz != disk_kv_expected_file_bytes(hdr)) continue;
++
++            uint64_t footer = 0;
++            f.seekg(static_cast<std::streamoff>(fsz - sizeof(uint64_t)), std::ios::beg);
++            f.read(reinterpret_cast<char*>(&footer), sizeof(footer));
++            if (!f || footer != kDiskKvFooterMagic) continue;
++
++            f.seekg(static_cast<std::streamoff>(sizeof(DiskKvHeader)), std::ios::beg);
++            std::vector<int32_t> toks(static_cast<size_t>(hdr.n_tokens));
++            f.read(reinterpret_cast<char*>(toks.data()),
++                   static_cast<std::streamsize>(toks.size() * sizeof(int32_t)));
++            if (!f) continue;
++            if (disk_kv_fnv1a_tokens(toks.data(), toks.size()) != hdr.prompt_hash) continue;
++            bool bad_tok = false;
++            for (int32_t t : toks) {
++                if (t < 0 || t >= vocab_size) { bad_tok = true; break; }
++            }
++            if (bad_tok) continue;
++
++            DiskKvEntry e;
++            e.path = p;
++            e.tokens = std::move(toks);
++            e.target_swa_oldest = hdr.target_swa_oldest;
++            e.draft_kv_oldest = hdr.draft_kv_oldest;
++            e.draft_kv_valid_from = hdr.draft_kv_valid_from;
++            e.prompt_hash = hdr.prompt_hash;
++            e.file_bytes = fsz;
++            auto ft = de.last_write_time(ec);
++            e.last_used_ms = ec ? now_ms() : file_time_to_unix_ms(ft);
++            entries_.push_back(std::move(e));
++        }
++
++        evict_to_budget(nullptr);
++        enabled_ = true;
++        return true;
++    }
++
++    // Longest usable prefix of `prompt_ids` already persisted on SSD (for deciding when to auto-save).
++    int longest_backed_prefix(const std::vector<int32_t>& prompt_ids,
++                              int target_sw_win, int target_swa_ring_cap,
++                              bool use_dflash, int draft_sw_win, int draft_block_size) const noexcept {
++        if (!enabled_ || entries_.empty() || prompt_ids.empty()) return 0;
++        const int n_prompt = static_cast<int>(prompt_ids.size());
++        int best = 0;
++        for (const auto& e : entries_) {
++            const int lim = std::min(n_prompt, static_cast<int>(e.tokens.size()));
++            if (lim <= best) continue;
++            int m = 0;
++            while (m < lim && e.tokens[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) {
++                ++m;
++            }
++            if (m <= best) continue;
++            if (target_swa_ring_cap > 0 && e.target_swa_oldest > 0) {
++                const int64_t earliest_target = std::max<int64_t>(
++                    0, static_cast<int64_t>(m) + 1 - target_sw_win);
++                if (earliest_target < e.target_swa_oldest) continue;
++            }
++            if (use_dflash) {
++                const int64_t earliest_df = (draft_sw_win > 0)
++                    ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + draft_block_size - draft_sw_win)
++                    : 0;
++                const int64_t df_floor = std::max(e.draft_kv_oldest, e.draft_kv_valid_from);
++                if (earliest_df < df_floor) continue;
++            }
++            best = m;
++        }
++        return best;
++    }
++
++    // Find best matching disk snapshot whose usable prefix strictly beats `min_match_exclusive`.
++    bool find_best_match(const std::vector<int32_t>& prompt_ids,
++                         int min_match_exclusive,
++                         int target_sw_win, int target_swa_ring_cap,
++                         bool use_dflash, int draft_sw_win, int draft_block_size,
++                         std::filesystem::path& out_path, int& out_match_len) {
++        out_path.clear();
++        out_match_len = 0;
++        if (!enabled_ || entries_.empty() || prompt_ids.size() < 2) return false;
++
++        const int n_prompt = static_cast<int>(prompt_ids.size());
++        size_t best_idx = SIZE_MAX;
++        int best_match = min_match_exclusive;
++        int64_t best_time = std::numeric_limits<int64_t>::min();
++
++        for (size_t i = 0; i < entries_.size(); ++i) {
++            const auto& e = entries_[i];
++            const int lim = std::min(n_prompt - 1, static_cast<int>(e.tokens.size()));
++            if (lim <= best_match) continue;
++
++            int m = 0;
++            while (m < lim && e.tokens[static_cast<size_t>(m)] == prompt_ids[static_cast<size_t>(m)]) {
++                ++m;
++            }
++            if (m <= best_match) continue;
++
++            if (target_swa_ring_cap > 0 && e.target_swa_oldest > 0) {
++                const int64_t earliest_target = std::max<int64_t>(
++                    0, static_cast<int64_t>(m) + 1 - target_sw_win);
++                if (earliest_target < e.target_swa_oldest) continue;
++            }
++            if (use_dflash) {
++                const int64_t earliest_df = (draft_sw_win > 0)
++                    ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + draft_block_size - draft_sw_win)
++                    : 0;
++                const int64_t df_floor = std::max(e.draft_kv_oldest, e.draft_kv_valid_from);
++                if (earliest_df < df_floor) continue;
++            }
++
++            if (m > best_match || (m == best_match && e.last_used_ms > best_time)) {
++                best_match = m;
++                best_idx = i;
++                best_time = e.last_used_ms;
++            }
++        }
++
++        if (best_idx == SIZE_MAX) return false;
++        entries_[best_idx].last_used_ms = now_ms();
++        out_path = entries_[best_idx].path;
++        out_match_len = best_match;
++        return true;
++    }
++
++    std::filesystem::path make_entry_path(uint64_t prompt_hash, int n_tokens) const {
++        char buf[64];
++        std::snprintf(buf, sizeof(buf), "glmkv_%016llx_%d.glmkv",
++                      static_cast<unsigned long long>(prompt_hash), n_tokens);
++        return dir_ / buf;
++    }
++
++    // Register a newly saved snapshot: only supersede an exact prefix snapshot when the new snapshot
++    // still satisfies SWA & DFlash ring-floor invariants at the old checkpoint length (so branchable
++    // older checkpoints survive until LRU eviction under max_bytes_).
++    void register_saved(DiskKvEntry entry) {
++        if (!enabled_) return;
++        entry.last_used_ms = now_ms();
++
++        std::vector<DiskKvEntry> kept;
++        kept.reserve(entries_.size() + 1);
++        for (auto& old : entries_) {
++            if (old.path == entry.path) continue;
++            bool superseded = false;
++            if (!old.tokens.empty() && old.tokens.size() <= entry.tokens.size()) {
++                size_t m = 0;
++                while (m < old.tokens.size() && old.tokens[m] == entry.tokens[m]) ++m;
++                if (m == old.tokens.size()) {
++                    bool swa_ok = true;
++                    if (target_swa_ring_cap_ > 0 && entry.target_swa_oldest > 0) {
++                        const int64_t earliest_target = std::max<int64_t>(
++                            0, static_cast<int64_t>(m) + 1 - target_sw_win_);
++                        swa_ok = (earliest_target >= entry.target_swa_oldest);
++                    }
++                    bool df_ok = true;
++                    if (has_draft_ && draft_sw_win_ > 0) {
++                        const int64_t earliest_df = std::max<int64_t>(
++                            0, static_cast<int64_t>(m) + 1 - draft_sw_win_);
++                        const int64_t df_floor = std::max(entry.draft_kv_oldest, entry.draft_kv_valid_from);
++                        df_ok = (earliest_df >= df_floor);
++                    }
++                    if (swa_ok && df_ok) superseded = true;
++                }
++            }
++            if (superseded) {
++                std::error_code ec;
++                std::filesystem::remove(old.path, ec);
++            } else {
++                kept.push_back(std::move(old));
++            }
++        }
++        const std::filesystem::path protected_path = entry.path;
++        kept.push_back(std::move(entry));
++        entries_ = std::move(kept);
++        evict_to_budget(&protected_path);
++    }
++
++    void remove_entry(const std::filesystem::path& p) {
++        entries_.erase(
++            std::remove_if(entries_.begin(), entries_.end(),
++                           [&](const DiskKvEntry& e) { return e.path == p; }),
++            entries_.end());
++    }
++
++private:
++    void evict_to_budget(const std::filesystem::path* keep_path) {
++        if (max_bytes_ == 0) return;
++        while (total_bytes() > max_bytes_ && !entries_.empty()) {
++            size_t victim = SIZE_MAX;
++            for (size_t i = 0; i < entries_.size(); ++i) {
++                if (keep_path && entries_[i].path == *keep_path) continue;
++                if (victim == SIZE_MAX || entries_[i].last_used_ms < entries_[victim].last_used_ms) {
++                    victim = i;
++                }
++            }
++            if (victim == SIZE_MAX) break;
++            std::error_code ec;
++            std::filesystem::remove(entries_[victim].path, ec);
++            entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(victim));
++        }
++    }
++
++    bool enabled_ = false;
++    std::filesystem::path dir_;
++    uint64_t max_bytes_ = 0;
++    int min_tokens_ = 1024;
++    int target_sw_win_ = 0;
++    int target_swa_ring_cap_ = 0;
++    bool has_draft_ = false;
++    int draft_sw_win_ = 0;
++    std::vector<DiskKvEntry> entries_;
++};
++
++} // namespace strata::glimmer
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 87a9cb1c4..667f6e579 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -17,6 +17,7 @@
+ #include "glimmer_cond_loop.cuh"
+ #include "glimmer_cpu_ffn.hpp"
+ #include "glimmer_cpu_selector.hpp"
++#include "glimmer_disk_cache.hpp"
+ #include "glimmer_dp4a_pp.cuh"
+ #include "glimmer_dp4a_t16.cuh"
+ #include "glimmer_engine.hpp"
+@@ -58,6 +59,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -1547,6 +1550,13 @@ struct GlimmerEngine::Impl {
+     int64_t draft_kv_oldest = 0;
+     int64_t draft_kv_valid_from = 0;
+ 
++    // Persistent SSD KV prompt cache (.glmkv)
++    DiskKvCacheManager disk_cache;
++    uint64_t disk_model_fp = 0;
++    uint64_t disk_draft_fp = 0;
++    uint64_t last_disk_saved_hash = 0;
++    int last_disk_saved_tokens = 0;
++
+     // Dual-GPU synchronization & staging
+     PinnedBuf<float> h_stage_res;
+     bool p2p_ok = false;
+@@ -1610,6 +1620,496 @@ struct GlimmerEngine::Impl {
+         kv_corrupted = true;
+     }
+ 
++    void compute_disk_fingerprints() {
++        const auto& cfg = model.cfg;
++        uint64_t mfp = 14695981039346656037ULL;
++        std::error_code ec;
++        const auto mpath = disk_kv_path_from_utf8(options.target_gguf);
++        const std::string mname = disk_kv_path_to_utf8(mpath.filename());
++        mfp = disk_kv_fnv1a_bytes(mname.data(), mname.size(), mfp);
++        const uint64_t msize = std::filesystem::is_regular_file(mpath, ec)
++                                   ? std::filesystem::file_size(mpath, ec)
++                                   : 0ULL;
++        mfp = disk_kv_fnv1a_u64(mfp, msize);
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.n_layers));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.n_embd));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.n_head));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.n_kv));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.head_dim));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(cfg.vocab_size));
++        mfp = disk_kv_fnv1a_u64(mfp, static_cast<uint64_t>(target_sw_win));
++        disk_model_fp = mfp;
++
++        uint64_t dfp = 14695981039346656037ULL;
++        if (model.df_cfg.enabled) {
++            const auto& dc = model.df_cfg;
++            const auto dpath = disk_kv_path_from_utf8(options.draft_gguf);
++            const std::string dname = disk_kv_path_to_utf8(dpath.filename());
++            dfp = disk_kv_fnv1a_bytes(dname.data(), dname.size(), dfp);
++            const uint64_t dsize = std::filesystem::is_regular_file(dpath, ec)
++                                       ? std::filesystem::file_size(dpath, ec)
++                                       : 0ULL;
++            dfp = disk_kv_fnv1a_u64(dfp, dsize);
++            dfp = disk_kv_fnv1a_u64(dfp, static_cast<uint64_t>(dc.n_layers));
++            dfp = disk_kv_fnv1a_u64(dfp, static_cast<uint64_t>(dc.n_kv));
++            dfp = disk_kv_fnv1a_u64(dfp, static_cast<uint64_t>(dc.head_dim));
++            dfp = disk_kv_fnv1a_u64(dfp, static_cast<uint64_t>(dc.block_size));
++        } else {
++            dfp = 0ULL;
++        }
++        disk_draft_fp = dfp;
++    }
++
++    DiskKvHeader make_disk_header_template(int n_tokens) const noexcept {
++        const auto& cfg = model.cfg;
++        DiskKvHeader h{};
++        h.magic = kDiskKvMagic;
++        h.version = kDiskKvVersion;
++        h.flags = model.df_cfg.enabled ? kDiskKvFlagDraft : 0u;
++        h.model_fingerprint = disk_model_fp;
++        h.draft_fingerprint = disk_draft_fp;
++        h.n_layers = cfg.n_layers;
++        h.n_global_layers = n_global_layers;
++        h.n_swa_layers = cfg.n_layers - n_global_layers;
++        h.global_kv_mode = static_cast<int32_t>(global_kv_mode);
++        h.swa_kv_mode = static_cast<int32_t>(swa_kv_mode);
++        h.target_sw_win = target_sw_win;
++        h.target_swa_alloc_cap = target_swa_alloc_cap;
++        h.target_swa_ring_cap = target_swa_ring_cap;
++        h.draft_layers = model.df_cfg.enabled ? model.df_cfg.n_layers : 0;
++        h.draft_sw_win = model.df_cfg.enabled ? draft_sw_win : 0;
++        h.draft_kv_alloc_cap = model.df_cfg.enabled ? draft_kv_alloc_cap : 0;
++        h.draft_kv_ring_cap = model.df_cfg.enabled ? draft_kv_ring_cap : 0;
++        h.global_row_bytes = static_cast<uint64_t>(kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim));
++        h.swa_row_bytes = static_cast<uint64_t>(kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim));
++        h.draft_row_bytes = model.df_cfg.enabled
++                                ? static_cast<uint64_t>(model.df_cfg.n_kv) *
++                                      static_cast<uint64_t>(model.df_cfg.head_dim) * sizeof(__half)
++                                : 0ULL;
++        h.n_tokens = n_tokens;
++        h.swa_saved_rows = (n_tokens > 0) ? std::min(n_tokens, target_swa_alloc_cap) : 0;
++        h.draft_saved_rows = (model.df_cfg.enabled && n_tokens > 0) ? std::min(n_tokens, draft_kv_alloc_cap) : 0;
++        h.target_swa_oldest = target_swa_oldest;
++        h.draft_kv_oldest = draft_kv_oldest;
++        h.draft_kv_valid_from = draft_kv_valid_from;
++        h.prompt_hash = 0;
++        h.payload_bytes = disk_kv_expected_payload_bytes(h);
++        return h;
++    }
++
++    bool save_kv_to_file_impl(const std::filesystem::path& dst_path, int& out_tokens, uint64_t& out_bytes,
++                              double& out_ms, std::string& out_kind, std::string& out_err,
++                              const std::function<void(uint64_t, uint64_t)>& on_progress = nullptr) {
++        out_tokens = 0;
++        out_bytes = 0;
++        out_ms = 0.0;
++        out_kind = "io";
++        out_err.clear();
++
++        if (paged_batch_active || parallel_slots > 1 || batch_active_count_impl() > 0) {
++            out_kind = "invalid";
++            out_err = "disk session save is only supported in solo C1 mode (--parallel 1)";
++            return false;
++        }
++        const int n_tok = static_cast<int>(cached_prompt.size());
++        if (kv_corrupted || n_tok <= 0 || kv_valid_end < n_tok) {
++            out_kind = "invalid";
++            out_err = "no valid cached conversation state to save";
++            return false;
++        }
++        if (disk_kv_is_symlink(dst_path)) {
++            out_kind = "invalid";
++            out_err = "refusing to save to symbolic link destination";
++            return false;
++        }
++
++        struct DevResetGuard {
++            ~DevResetGuard() { (void)cudaSetDevice(0); }
++        } dev_guard;
++
++        const double t0 = now_sec();
++        const auto& cfg = model.cfg;
++
++        for (int d = 0; d < model.num_gpus; ++d) {
++            cudaError_t ce = cudaSetDevice(d);
++            if (ce == cudaSuccess) ce = cudaStreamSynchronize(ws[d].stream);
++            if (ce != cudaSuccess) {
++                out_kind = "io";
++                out_err = std::string("CUDA sync failed before save: ") + cudaGetErrorString(ce);
++                return false;
++            }
++        }
++
++        DiskKvHeader hdr = make_disk_header_template(n_tok);
++        hdr.prompt_hash = disk_kv_fnv1a_tokens(cached_prompt.data(), cached_prompt.size());
++        const uint64_t total_file_bytes = disk_kv_expected_file_bytes(hdr);
++
++        std::error_code ec;
++        const std::filesystem::path parent_dir = dst_path.has_parent_path() ? dst_path.parent_path() : std::filesystem::path(".");
++        if (dst_path.has_parent_path()) {
++            std::filesystem::create_directories(parent_dir, ec);
++        }
++        // Preflight free disk space check before writing large KV snapshots.
++        const auto sp = std::filesystem::space(parent_dir, ec);
++        if (!ec && sp.available < total_file_bytes) {
++            out_kind = "storage";
++            out_err = "insufficient disk space for session save (need " +
++                      std::to_string(total_file_bytes / (1024ULL * 1024ULL)) + " MiB, available " +
++                      std::to_string(sp.available / (1024ULL * 1024ULL)) + " MiB)";
++            return false;
++        }
++
++        const std::filesystem::path tmp_path = disk_kv_make_tmp_path(dst_path);
++        if (disk_kv_is_symlink(tmp_path)) {
++            out_kind = "invalid";
++            out_err = "refusing to write temporary symbolic link";
++            return false;
++        }
++
++        constexpr size_t kChunkBytes = 16u * 1024u * 1024u;
++        std::vector<uint8_t> stage(kChunkBytes);
++        uint64_t moved_bytes = 0;
++
++        auto fail_cleanup = [&](const std::string& kind, const std::string& msg) -> bool {
++            std::error_code rec;
++            std::filesystem::remove(tmp_path, rec);
++            out_kind = kind;
++            out_err = msg;
++            return false;
++        };
++
++        {
++            std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
++            if (!f) {
++                return fail_cleanup("io", "failed to open temporary session file for writing");
++            }
++
++            f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
++            f.write(reinterpret_cast<const char*>(cached_prompt.data()),
++                    static_cast<std::streamsize>(cached_prompt.size() * sizeof(int32_t)));
++            if (!f) return fail_cleanup("storage", "failed writing session header/tokens");
++            moved_bytes += sizeof(hdr) + cached_prompt.size() * sizeof(int32_t);
++
++            std::string dump_kind = "io";
++            std::string dump_err;
++            auto dump_buf = [&](int dev, const void* src_ptr, size_t nbytes) -> bool {
++                if (nbytes == 0) return true;
++                if (!src_ptr) { dump_kind = "io"; dump_err = "null KV buffer pointer"; return false; }
++                cudaError_t ce = cudaSetDevice(dev);
++                if (ce != cudaSuccess) { dump_kind = "io"; dump_err = cudaGetErrorString(ce); return false; }
++                const auto* base = static_cast<const uint8_t*>(src_ptr);
++                size_t off = 0;
++                while (off < nbytes) {
++                    const size_t n = std::min(kChunkBytes, nbytes - off);
++                    ce = cudaMemcpy(stage.data(), base + off, n, cudaMemcpyDefault);
++                    if (ce != cudaSuccess) {
++                        dump_kind = "io";
++                        dump_err = std::string("cudaMemcpy failed: ") + cudaGetErrorString(ce);
++                        return false;
++                    }
++                    f.write(reinterpret_cast<const char*>(stage.data()), static_cast<std::streamsize>(n));
++                    if (!f) {
++                        dump_kind = "storage";
++                        dump_err = "disk write failed while saving KV payload";
++                        return false;
++                    }
++                    off += n;
++                    moved_bytes += n;
++                    if (on_progress && (off == nbytes || n == kChunkBytes)) {
++                        on_progress(std::min(moved_bytes, total_file_bytes), total_file_bytes);
++                    }
++                }
++                return true;
++            };
++
++            for (int l = 0; l < cfg.n_layers; ++l) {
++                const int d = model.layers[l].device;
++                const auto& w = ws[d];
++                const bool is_full = (cfg.sw_pattern[l] == 0);
++                const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
++                const void* pk = (lkv == KvMode::Fp16) ? static_cast<const void*>(w.cache_k[l])
++                                                       : static_cast<const void*>(w.cache_k8[l]);
++                const void* pv = (lkv == KvMode::Fp16) ? static_cast<const void*>(w.cache_v[l])
++                                                       : static_cast<const void*>(w.cache_v8[l]);
++                const size_t bytes_1 = is_full
++                                           ? (static_cast<size_t>(hdr.n_tokens) * static_cast<size_t>(hdr.global_row_bytes))
++                                           : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
++                if (!dump_buf(d, pk, bytes_1) || !dump_buf(d, pv, bytes_1)) {
++                    return fail_cleanup(dump_kind, "layer " + std::to_string(l) + ": " + dump_err);
++                }
++            }
++
++            if ((hdr.flags & kDiskKvFlagDraft) != 0) {
++                const int dd = model.draft_device;
++                const auto& dw = ws[dd];
++                const size_t dbytes_1 = static_cast<size_t>(hdr.draft_saved_rows) * static_cast<size_t>(hdr.draft_row_bytes);
++                for (int l = 0; l < model.df_cfg.n_layers; ++l) {
++                    if (!dump_buf(dd, dw.df_cache_k[static_cast<size_t>(l)], dbytes_1) ||
++                        !dump_buf(dd, dw.df_cache_v[static_cast<size_t>(l)], dbytes_1)) {
++                        return fail_cleanup(dump_kind, "DFlash layer " + std::to_string(l) + ": " + dump_err);
++                    }
++                }
++            }
++
++            const uint64_t footer = kDiskKvFooterMagic;
++            f.write(reinterpret_cast<const char*>(&footer), sizeof(footer));
++            f.flush();
++            if (!f) return fail_cleanup("storage", "failed flushing session file to disk");
++        }
++
++        std::string rerr;
++        if (!disk_kv_atomic_replace(tmp_path, dst_path, rerr)) {
++            return fail_cleanup("io", rerr);
++        }
++
++        out_tokens = n_tok;
++        out_bytes = total_file_bytes;
++        out_ms = (now_sec() - t0) * 1000.0;
++        return true;
++    }
++
++    bool restore_kv_from_file_impl(const std::filesystem::path& src_path, int& out_tokens, uint64_t& out_bytes,
++                                   double& out_ms, std::string& out_kind, std::string& out_err,
++                                   const std::function<void(uint64_t, uint64_t)>& on_progress = nullptr) {
++        out_tokens = 0;
++        out_bytes = 0;
++        out_ms = 0.0;
++        out_kind = "io";
++        out_err.clear();
++
++        if (paged_batch_active || parallel_slots > 1 || batch_active_count_impl() > 0) {
++            out_kind = "invalid";
++            out_err = "disk session restore is only supported in solo C1 mode (--parallel 1)";
++            return false;
++        }
++        if (disk_kv_is_symlink(src_path)) {
++            out_kind = "invalid";
++            out_err = "refusing to restore from symbolic link";
++            return false;
++        }
++
++        struct DevResetGuard {
++            ~DevResetGuard() { (void)cudaSetDevice(0); }
++        } dev_guard;
++
++        const double t0 = now_sec();
++        std::error_code ec;
++        if (!std::filesystem::is_regular_file(src_path, ec)) {
++            out_kind = "invalid";
++            out_err = "session file does not exist";
++            return false;
++        }
++        const uint64_t fsz = std::filesystem::file_size(src_path, ec);
++        if (ec || fsz < sizeof(DiskKvHeader) + sizeof(uint64_t)) {
++            out_kind = "invalid";
++            out_err = "session file is truncated or unreadable";
++            return false;
++        }
++
++        std::ifstream f(src_path, std::ios::binary);
++        if (!f) {
++            out_kind = "io";
++            out_err = "failed to open session file for reading";
++            return false;
++        }
++
++        DiskKvHeader hdr{};
++        f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
++        if (!f) {
++            out_kind = "invalid";
++            out_err = "failed reading session header";
++            return false;
++        }
++
++        const DiskKvHeader tmpl = make_disk_header_template(hdr.n_tokens);
++        std::string why;
++        if (!disk_kv_headers_compatible(hdr, tmpl, max_ctx, why)) {
++            out_kind = "invalid";
++            out_err = why;
++            return false;
++        }
++        const uint64_t exp_fsz = disk_kv_expected_file_bytes(hdr);
++        if (fsz != exp_fsz) {
++            out_kind = "invalid";
++            out_err = "session file size mismatch (expected " + std::to_string(exp_fsz) +
++                      ", got " + std::to_string(fsz) + ")";
++            return false;
++        }
++
++        uint64_t footer = 0;
++        f.seekg(static_cast<std::streamoff>(fsz - sizeof(uint64_t)), std::ios::beg);
++        f.read(reinterpret_cast<char*>(&footer), sizeof(footer));
++        if (!f || footer != kDiskKvFooterMagic) {
++            out_kind = "invalid";
++            out_err = "session file footer magic verification failed (corrupt or incomplete file)";
++            return false;
++        }
++
++        f.seekg(static_cast<std::streamoff>(sizeof(DiskKvHeader)), std::ios::beg);
++        std::vector<int32_t> loaded_tokens(static_cast<size_t>(hdr.n_tokens));
++        f.read(reinterpret_cast<char*>(loaded_tokens.data()),
++               static_cast<std::streamsize>(loaded_tokens.size() * sizeof(int32_t)));
++        if (!f || disk_kv_fnv1a_tokens(loaded_tokens.data(), loaded_tokens.size()) != hdr.prompt_hash) {
++            out_kind = "invalid";
++            out_err = "session file prompt token checksum mismatch";
++            return false;
++        }
++        const auto& cfg = model.cfg;
++        for (int32_t tid_v : loaded_tokens) {
++            if (tid_v < 0 || tid_v >= cfg.vocab_size) {
++                out_kind = "invalid";
++                out_err = "session file contains out-of-vocabulary token ID";
++                return false;
++            }
++        }
++
++        try {
++            const int need_tok = std::min(
++                max_ctx, hdr.n_tokens + (model.df_cfg.enabled ? model.df_cfg.block_size : 0));
++            ensure_kv_mapped(need_tok);
++        } catch (const std::exception& e) {
++            out_kind = "memory";
++            out_err = std::string("failed mapping elastic KV for restore: ") + e.what();
++            return false;
++        }
++
++        for (int d = 0; d < model.num_gpus; ++d) {
++            cudaError_t ce = cudaSetDevice(d);
++            if (ce == cudaSuccess) ce = cudaStreamSynchronize(ws[d].stream);
++            if (ce != cudaSuccess) {
++                out_kind = "io";
++                out_err = std::string("CUDA sync failed before restore: ") + cudaGetErrorString(ce);
++                return false;
++            }
++        }
++
++        constexpr size_t kChunkBytes = 16u * 1024u * 1024u;
++        std::vector<uint8_t> stage(kChunkBytes);
++        uint64_t moved_bytes = sizeof(hdr) + loaded_tokens.size() * sizeof(int32_t);
++
++        auto load_buf = [&](int dev, void* dst_ptr, size_t nbytes) -> bool {
++            if (nbytes == 0) return true;
++            if (!dst_ptr) return false;
++            if (cudaSetDevice(dev) != cudaSuccess) return false;
++            auto* base = static_cast<uint8_t*>(dst_ptr);
++            size_t off = 0;
++            while (off < nbytes) {
++                const size_t n = std::min(kChunkBytes, nbytes - off);
++                f.read(reinterpret_cast<char*>(stage.data()), static_cast<std::streamsize>(n));
++                if (!f) return false;
++                cudaError_t ce = cudaMemcpy(base + off, stage.data(), n, cudaMemcpyDefault);
++                if (ce != cudaSuccess) return false;
++                off += n;
++                moved_bytes += n;
++                if (on_progress && (off == nbytes || n == kChunkBytes)) {
++                    on_progress(std::min(moved_bytes, exp_fsz), exp_fsz);
++                }
++            }
++            return true;
++        };
++
++        for (int l = 0; l < cfg.n_layers; ++l) {
++            const int d = model.layers[l].device;
++            auto& w = ws[d];
++            const bool is_full = (cfg.sw_pattern[l] == 0);
++            const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
++            void* pk = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l])
++                                             : static_cast<void*>(w.cache_k8[l]);
++            void* pv = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l])
++                                             : static_cast<void*>(w.cache_v8[l]);
++            const size_t bytes_1 = is_full
++                                       ? (static_cast<size_t>(hdr.n_tokens) * static_cast<size_t>(hdr.global_row_bytes))
++                                       : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
++            if (!load_buf(d, pk, bytes_1) || !load_buf(d, pv, bytes_1)) {
++                invalidate_cache();
++                out_kind = "io";
++                out_err = "failed restoring KV payload for layer " + std::to_string(l);
++                return false;
++            }
++        }
++
++        if ((hdr.flags & kDiskKvFlagDraft) != 0) {
++            const int dd = model.draft_device;
++            auto& dw = ws[dd];
++            const size_t dbytes_1 = static_cast<size_t>(hdr.draft_saved_rows) * static_cast<size_t>(hdr.draft_row_bytes);
++            for (int l = 0; l < model.df_cfg.n_layers; ++l) {
++                if (!load_buf(dd, dw.df_cache_k[static_cast<size_t>(l)], dbytes_1) ||
++                    !load_buf(dd, dw.df_cache_v[static_cast<size_t>(l)], dbytes_1)) {
++                    invalidate_cache();
++                    out_kind = "io";
++                    out_err = "failed restoring DFlash KV payload for layer " + std::to_string(l);
++                    return false;
++                }
++            }
++        }
++
++        cached_prompt = std::move(loaded_tokens);
++        kv_valid_end = hdr.n_tokens;
++        target_swa_oldest = hdr.target_swa_oldest;
++        draft_kv_oldest = hdr.draft_kv_oldest;
++        draft_kv_valid_from = hdr.draft_kv_valid_from;
++        kv_corrupted = false;
++        last_disk_saved_hash = hdr.prompt_hash;
++        last_disk_saved_tokens = hdr.n_tokens;
++
++        out_tokens = hdr.n_tokens;
++        out_bytes = exp_fsz;
++        out_ms = (now_sec() - t0) * 1000.0;
++        return true;
++    }
++
++    void maybe_auto_save_disk_cache() {
++        if (!disk_cache.enabled() || paged_batch_active || parallel_slots > 1 || kv_corrupted) return;
++        const int n_tok = static_cast<int>(cached_prompt.size());
++        if (n_tok < disk_cache.min_tokens() || kv_valid_end < n_tok) return;
++
++        // Skip auto-saving a single snapshot that exceeds the total configured SSD cache budget.
++        const uint64_t est_bytes = disk_kv_expected_file_bytes(make_disk_header_template(n_tok));
++        if (disk_cache.max_bytes() > 0 && est_bytes > disk_cache.max_bytes()) {
++            std::fprintf(stderr,
++                         "[glimmer] disk-cache: auto-save skipped (%d tokens = %.1f MiB exceeds %.0f MiB budget)\n",
++                         n_tok,
++                         static_cast<double>(est_bytes) / (1024.0 * 1024.0),
++                         static_cast<double>(disk_cache.max_bytes()) / (1024.0 * 1024.0));
++            return;
++        }
++
++        const uint64_t phash = disk_kv_fnv1a_tokens(cached_prompt.data(), cached_prompt.size());
++        if (phash == last_disk_saved_hash && n_tok == last_disk_saved_tokens) return;
++
++        const auto dst = disk_cache.make_entry_path(phash, n_tok);
++        int saved_tok = 0;
++        uint64_t saved_bytes = 0;
++        double saved_ms = 0.0;
++        std::string kind, err;
++        if (!save_kv_to_file_impl(dst, saved_tok, saved_bytes, saved_ms, kind, err)) {
++            std::fprintf(stderr, "[glimmer] disk-cache: auto-save skipped (%s): %s\n",
++                         kind.c_str(), err.c_str());
++            return;
++        }
++
++        DiskKvEntry entry;
++        entry.path = dst;
++        entry.tokens = cached_prompt;
++        entry.target_swa_oldest = target_swa_oldest;
++        entry.draft_kv_oldest = draft_kv_oldest;
++        entry.draft_kv_valid_from = draft_kv_valid_from;
++        entry.prompt_hash = phash;
++        entry.file_bytes = saved_bytes;
++        disk_cache.register_saved(std::move(entry));
++        last_disk_saved_hash = phash;
++        last_disk_saved_tokens = n_tok;
++
++        std::fprintf(stderr,
++                     "[glimmer] disk-cache: saved %d tokens (%.1f MiB in %.1f ms; files=%zu, used=%.1f/%.0f MiB)\n",
++                     saved_tok,
++                     static_cast<double>(saved_bytes) / (1024.0 * 1024.0),
++                     saved_ms,
++                     disk_cache.entry_count(),
++                     static_cast<double>(disk_cache.total_bytes()) / (1024.0 * 1024.0),
++                     static_cast<double>(disk_cache.max_bytes()) / (1024.0 * 1024.0));
++    }
++
+     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
+         return ((w.sm_major > 7) || (w.sm_major == 7 && w.sm_minor >= 5)) && !disable_tc16;
+     }
+@@ -2889,6 +3389,22 @@ struct GlimmerEngine::Impl {
+                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
+                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
+                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
++
++        // 11b. Initialize persistent SSD KV cache index (C1 solo mode).
++        compute_disk_fingerprints();
++        if (!paged_batch_active && parallel_slots == 1 && !options.disk_cache_dir.empty() && options.disk_cache_max_mib > 0) {
++            const DiskKvHeader tmpl = make_disk_header_template(0);
++            if (disk_cache.init(options.disk_cache_dir, options.disk_cache_max_mib,
++                                options.disk_cache_min_tokens, tmpl, max_ctx, cfg.vocab_size)) {
++                std::fprintf(stderr,
++                             "[glimmer] disk-cache: ON dir=%s files=%zu used=%.1f/%d MiB min_tokens=%d\n",
++                             options.disk_cache_dir.c_str(),
++                             disk_cache.entry_count(),
++                             static_cast<double>(disk_cache.total_bytes()) / (1024.0 * 1024.0),
++                             options.disk_cache_max_mib,
++                             disk_cache.min_tokens());
++            }
++        }
+         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
+         //     gets zero capture/instantiation overhead inside decode_s.
+         if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
+@@ -8338,6 +8854,20 @@ void GlimmerEngine::invalidate_cache() {
+     impl_->invalidate_cache();
+ }
+ 
++bool GlimmerEngine::save_session_file(const std::string& path, int& out_tokens, uint64_t& out_bytes,
++                                      double& out_ms, std::string& out_kind, std::string& out_err,
++                                      const std::function<void(uint64_t, uint64_t)>& on_progress) {
++    return impl_->save_kv_to_file_impl(
++        disk_kv_path_from_utf8(path), out_tokens, out_bytes, out_ms, out_kind, out_err, on_progress);
++}
++
++bool GlimmerEngine::restore_session_file(const std::string& path, int& out_tokens, uint64_t& out_bytes,
++                                         double& out_ms, std::string& out_kind, std::string& out_err,
++                                         const std::function<void(uint64_t, uint64_t)>& on_progress) {
++    return impl_->restore_kv_from_file_impl(
++        disk_kv_path_from_utf8(path), out_tokens, out_bytes, out_ms, out_kind, out_err, on_progress);
++}
++
+ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) const {
+     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+@@ -8711,6 +9241,34 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+     if (pos0_override < 0 && reuse_prefix) {
+         cached = match_cached_prefix(prompt_ids, true);
+     }
++    // Check persistent SSD KV cache when it offers a strictly longer valid prefix than live VRAM.
++    if (!impl_->paged_batch_active && pos0_override < 0 && cache_prefix_override == nullptr && reuse_prefix && impl_->disk_cache.enabled()) {
++        std::filesystem::path disk_path;
++        int disk_match = 0;
++        if (impl_->disk_cache.find_best_match(
++                prompt_ids, cached,
++                impl_->target_sw_win, impl_->target_swa_ring_cap,
++                use_dflash, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
++                disk_path, disk_match)) {
++            int rtok = 0;
++            uint64_t rbytes = 0;
++            double rms = 0.0;
++            std::string rkind, rerr;
++            if (impl_->restore_kv_from_file_impl(disk_path, rtok, rbytes, rms, rkind, rerr)) {
++                cached = disk_match;
++                std::fprintf(stderr,
++                             "[glimmer] disk-cache: restored %d/%d tokens (%.1f MiB in %.1f ms) from %s\n",
++                             disk_match, rtok,
++                             static_cast<double>(rbytes) / (1024.0 * 1024.0),
++                             rms,
++                             disk_kv_path_to_utf8(disk_path.filename()).c_str());
++            } else {
++                std::fprintf(stderr, "[glimmer] disk-cache: restore failed (%s): %s\n",
++                             rkind.c_str(), rerr.c_str());
++                impl_->disk_cache.remove_entry(disk_path);
++            }
++        }
++    }
+     if (cached == 0 && start_pos == 0) {
+         impl_->release_solo_paged_slot0();
+         impl_->target_swa_oldest = 0;
+@@ -8871,10 +9429,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+     stats.rounds = 1;
+ 
+     if (on_delta && !on_delta({tok})) {
+-        if (cache_prefix_override != nullptr) {
++        if (reuse_prefix && cache_prefix_override != nullptr) {
+             impl_->cached_prompt = *cache_prefix_override;
+             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+-        } else if (pos0_override < 0) {
++        } else if (reuse_prefix && pos0_override < 0) {
+             impl_->cached_prompt = prompt_ids;
+             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+         } else {
+@@ -8891,6 +9449,20 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         return generated;
+     }
+ 
++    // Auto-save clean prefill-end checkpoint AFTER emitting the first token (zero TTFT stall, skipped on cancel)
++    // and BEFORE decode/thinking advances SWA/DFlash rings. Gate against SSD-backed progress (not live VRAM).
++    if (reuse_prefix && pos0_override < 0 && cache_prefix_override == nullptr && !impl_->paged_batch_active && impl_->parallel_slots == 1 &&
++        impl_->disk_cache.enabled() && n_prompt >= impl_->disk_cache.min_tokens()) {
++        const int disk_backed = impl_->disk_cache.longest_backed_prefix(
++            prompt_ids, impl_->target_sw_win, impl_->target_swa_ring_cap,
++            use_dflash, impl_->draft_sw_win, impl_->model.df_cfg.block_size);
++        if (disk_backed == 0 || (n_prompt - disk_backed) >= 256) {
++            impl_->cached_prompt = prompt_ids;
++            impl_->kv_valid_end = n_prompt;
++            impl_->maybe_auto_save_disk_cache();
++        }
++    }
++
+     const double t_dec_start = now_sec();
+     if (impl_->prof_ops && impl_->model.num_gpus == 1) {
+         for (auto& s : impl_->op_stats) s = {};
+@@ -9371,11 +9943,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         }
+     }
+ 
+-    if (cache_prefix_override != nullptr) {
++    if (reuse_prefix && cache_prefix_override != nullptr) {
+         impl_->cached_prompt = *cache_prefix_override;
+         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+-    } else if (pos0_override < 0) {
++    } else if (reuse_prefix && pos0_override < 0) {
+         impl_->cached_prompt = prompt_ids;
+         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index ee3cf5dbc..abf2f2431 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -87,6 +87,9 @@ struct GlimmerEngineOptions {
+     int image_cache_disk_mib = 2048;
+     int image_cache_disk_days = 30;
+     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
++    std::string disk_cache_dir;             // Optional SSD directory for automatic persistent KV prompt cache (.glmkv)
++    int disk_cache_max_mib = 10240;         // Max SSD disk cache budget in MiB (LRU eviction when exceeded)
++    int disk_cache_min_tokens = 1024;       // Minimum prompt+history tokens before auto-saving to SSD
+ };
+ 
+ struct BatchSlotStep {
+@@ -179,6 +182,14 @@ public:
+         const std::vector<int32_t>* cache_prefix_override);
+ #endif
+ 
++    // Save / restore current C1 solo KV state to/from a disk session file (.glmkv).
++    bool save_session_file(const std::string& path, int& out_tokens, uint64_t& out_bytes,
++                           double& out_ms, std::string& out_kind, std::string& out_err,
++                           const std::function<void(uint64_t done, uint64_t total)>& on_progress = nullptr);
++    bool restore_session_file(const std::string& path, int& out_tokens, uint64_t& out_bytes,
++                              double& out_ms, std::string& out_kind, std::string& out_err,
++                              const std::function<void(uint64_t done, uint64_t total)>& on_progress = nullptr);
++
+     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
+     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
+                                   const SampleOptions& opts, bool reuse_prefix,
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 383e6210c..dde8f42ff 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -623,8 +623,74 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+             std::fflush(stdout);
+             continue;
+         }
++        if (line.rfind("SAVE ", 0) == 0) {
++            const std::string path = line.substr(5);
++            if (path.empty()) {
++                std::printf("SERR invalid 0 empty session path\n");
++                std::fflush(stdout);
++                continue;
++            }
++            if (engine.batch_active_count() > 0) {
++                std::printf("SERR invalid 0 cannot save session while batch slots are active\n");
++                std::fflush(stdout);
++                continue;
++            }
++            int saved_tokens = 0;
++            uint64_t saved_bytes = 0;
++            double saved_ms = 0.0;
++            std::string skind, serr;
++            auto on_prog = [](uint64_t done, uint64_t total) {
++                std::printf("SESSION %llu %llu\n",
++                            static_cast<unsigned long long>(done),
++                            static_cast<unsigned long long>(total));
++                std::fflush(stdout);
++            };
++            if (engine.save_session_file(path, saved_tokens, saved_bytes, saved_ms, skind, serr, on_prog)) {
++                std::printf("SAVED %d %llu %.1f\n",
++                            saved_tokens, static_cast<unsigned long long>(saved_bytes), saved_ms);
++            } else {
++                if (skind.empty()) skind = "io";
++                for (char& ch : serr) { if (ch == '\r' || ch == '\n') ch = ' '; }
++                std::printf("SERR %s 0 %s\n", skind.c_str(), serr.c_str());
++            }
++            std::fflush(stdout);
++            continue;
++        }
++        if (line.rfind("RESTORE ", 0) == 0) {
++            const std::string path = line.substr(8);
++            if (path.empty()) {
++                std::printf("SERR invalid 0 empty session path\n");
++                std::fflush(stdout);
++                continue;
++            }
++            if (engine.batch_active_count() > 0) {
++                std::printf("SERR invalid 0 cannot restore session while batch slots are active\n");
++                std::fflush(stdout);
++                continue;
++            }
++            int restored_tokens = 0;
++            uint64_t restored_bytes = 0;
++            double restored_ms = 0.0;
++            std::string rkind, rerr;
++            auto on_prog = [](uint64_t done, uint64_t total) {
++                std::printf("SESSION %llu %llu\n",
++                            static_cast<unsigned long long>(done),
++                            static_cast<unsigned long long>(total));
++                std::fflush(stdout);
++            };
++            if (engine.restore_session_file(path, restored_tokens, restored_bytes, restored_ms, rkind, rerr, on_prog)) {
++                std::printf("RESTORED %d %llu %.1f\n",
++                            restored_tokens, static_cast<unsigned long long>(restored_bytes), restored_ms);
++            } else {
++                if (rkind.empty()) rkind = "io";
++                for (char& ch : rerr) { if (ch == '\r' || ch == '\n') ch = ' '; }
++                std::printf("SERR %s 0 %s\n", rkind.c_str(), rerr.c_str());
++            }
++            std::fflush(stdout);
++            continue;
++        }
+         if (line.rfind("GEN ", 0) != 0) {
+-            std::printf("ERR unknown command (expected GEN, BGEN, BSTOP, STOP, PREFILL, ENC_IMG, IMG, or QUIT; got: %.64s)\n", line.c_str());
++            std::printf("ERR unknown command (expected GEN, BGEN, BSTOP, STOP, SAVE, RESTORE, PREFILL, ENC_IMG, IMG, or QUIT; got: %.64s)\n", line.c_str());
+             std::fflush(stdout);
+             continue;
+         }
+@@ -1531,7 +1597,9 @@ void print_usage() {
+               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
+               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
+-              << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
++              << "                 [--kv-spill-dir DIR] [--disk-cache-dir DIR]\n"
++              << "                 [--disk-cache-max-mib N] [--disk-cache-min-tokens N]\n"
++              << "                 [--fast-exp2] [--no-tc16]\n"
+               << "                 [--profile-ops] [--profile]\n"
+               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
+               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
+@@ -1598,6 +1666,12 @@ int main(int argc, char** argv) {
+                 }
+             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
+                 opts.kv_spill_dir = argv[++i];
++            } else if (a == "--disk-cache-dir" && i + 1 < argc) {
++                opts.disk_cache_dir = argv[++i];
++            } else if (a == "--disk-cache-max-mib" && i + 1 < argc) {
++                opts.disk_cache_max_mib = std::max(0, std::stoi(argv[++i]));
++            } else if (a == "--disk-cache-min-tokens" && i + 1 < argc) {
++                opts.disk_cache_min_tokens = std::max(1, std::stoi(argv[++i]));
+             } else if (a == "--gpus" && i + 1 < argc) {
+                 opts.gpus = std::stoi(argv[++i]);
+             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
+diff --git a/engine/src/glimmer/hip/glimmer_hip_engine.cu b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+index 525ef49ae..5bea1b247 100644
+--- a/engine/src/glimmer/hip/glimmer_hip_engine.cu
++++ b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+@@ -4666,6 +4666,24 @@ void GlimmerEngine::invalidate_cache() {
+     impl_->invalidate_cache();
+ }
+ 
++bool GlimmerEngine::save_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                      double& out_ms, std::string& out_kind, std::string& out_err,
++                                      const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
++bool GlimmerEngine::restore_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                         double& out_ms, std::string& out_kind, std::string& out_err,
++                                         const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
+ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) const {
+     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+diff --git a/engine/src/glimmer/metal/glimmer_metal_engine.mm b/engine/src/glimmer/metal/glimmer_metal_engine.mm
+index 1b997971a..647a3e318 100644
+--- a/engine/src/glimmer/metal/glimmer_metal_engine.mm
++++ b/engine/src/glimmer/metal/glimmer_metal_engine.mm
+@@ -2466,6 +2466,24 @@ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+ void GlimmerEngine::invalidate_cache() { impl_->invalidate_cache(); }
+ 
++bool GlimmerEngine::save_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                      double& out_ms, std::string& out_kind, std::string& out_err,
++                                      const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
++bool GlimmerEngine::restore_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                         double& out_ms, std::string& out_kind, std::string& out_err,
++                                         const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
+ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) const {
+     if (batch_active_count() > 0) return 0;
+diff --git a/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp b/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
+index 0dab4b083..bd2f0e611 100644
+--- a/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
++++ b/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
+@@ -2970,6 +2970,24 @@ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+ void GlimmerEngine::invalidate_cache() { impl_->invalidate_cache(); }
+ 
++bool GlimmerEngine::save_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                      double& out_ms, std::string& out_kind, std::string& out_err,
++                                      const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
++bool GlimmerEngine::restore_session_file(const std::string&, int& out_tokens, uint64_t& out_bytes,
++                                         double& out_ms, std::string& out_kind, std::string& out_err,
++                                         const std::function<void(uint64_t, uint64_t)>&) {
++    out_tokens = 0; out_bytes = 0; out_ms = 0.0;
++    out_kind = "invalid";
++    out_err = "disk session save/restore is currently only supported on the CUDA backend";
++    return false;
++}
++
+ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
+                                             int& out_tokens, std::string& err,
+                                             const std::function<bool(int done, int total)>& on_chunk,

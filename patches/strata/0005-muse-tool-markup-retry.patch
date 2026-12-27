@@ -1,0 +1,348 @@
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 4275f6c00..9f73c7238 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -365,7 +365,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
+     openai_collect,
+ )
+ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
+-                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
++                            Hy4OutputParser, InklingOutputParser, JsonOutputParser, MuseOutputParser, OutputParser,
+                             parser_for_template, anthropic_to_messages, anthropic_tools,
+                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
+                             tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS,
+@@ -7920,9 +7920,14 @@ class Service:
+         # the names the parser takes as declared: the request's tools and those its history called (#4663)
+         declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
+                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
+-        # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
+-        hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")
+-                                   and issubclass(self.parser_cls, OutputParser)))
++        # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser, InklingOutputParser and MuseOutputParser
++        is_muse_retry = bool(self.muse or self.parser_cls is MuseOutputParser)
++        hold = ToolMarkupHold(
++            bool(self.tool_markup_retry and declared
++                 and (self.family in (None, "qwen4", "muse", "glimmer") or is_muse_retry)
++                 and issubclass(self.parser_cls, OutputParser)),
++            allow_inline=is_muse_retry,
++        )
+         parser_done, markup_retried = False, None
+ 
+         def cut(evs):
+@@ -8422,6 +8427,7 @@ class Service:
+                                 near = closest_declared(names[0], declared) if names else None
+                                 retry_form = ("inkling" if self.parser_cls is InklingOutputParser
+                                               else "hy4" if self.parser_cls is Hy4OutputParser
++                                              else "muse" if self.parser_cls is MuseOutputParser
+                                               else "json" if issubclass(self.parser_cls, JsonOutputParser)
+                                               else "xml")
+                                 note = tool_retry_note(kind, names[:3], declared, near, form=retry_form)
+@@ -8431,6 +8437,12 @@ class Service:
+                                         + inkling_dialect.END_MSG + inkling_dialect.MSG_MODEL + (forced_text or ""),
+                                         parse_special=True,
+                                     )
++                                elif is_muse_retry:
++                                    extra = self.tok.encode(
++                                        muse_dialect.EOT + "<|start|>user" + muse_dialect.MSG + note
++                                        + muse_dialect.EOT + "<|start|>assistant" + (forced_text or ""),
++                                        parse_special=True,
++                                    )
+                                 else:
+                                     extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                             + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+diff --git a/terminal/serve/server_parts/core.py b/terminal/serve/server_parts/core.py
+index cb78ebe4d..3b8d75a61 100644
+--- a/terminal/serve/server_parts/core.py
++++ b/terminal/serve/server_parts/core.py
+@@ -216,6 +216,10 @@ TOOL_RETRY_MIN_ROOM = 64     # (a): the retry runs only with this many output to
+ 
+ 
+ _MARKUP_OPENER = re.compile(r"<tool_call>|<function=")
++_MARKUP_OPENER_MUSE = re.compile(r"<tool_call>|<function=|<atem:function_calls>|<atem:invoke\b")
++_ATEM_CALLS_START, _ATEM_CALLS_END = "<atem:function_calls>", "</atem:function_calls>"
++_ATEM_INVOKE_START, _ATEM_INVOKE_END = "<atem:invoke", "</atem:invoke>"
++_INLINE_SENTENCE_END = (".", ":", "!", "?", "。", "！", "？", "：")
+ 
+ 
+ def _line_start(s: str, i: int) -> bool:
+@@ -225,27 +229,35 @@ def _line_start(s: str, i: int) -> bool:
+ 
+ def dead_markup_tail(text: str) -> tuple[int, str] | None:
+     """The tool-call markup a reply's text ends in: (where the run of blocks at the end starts, "cut_off" | "unreadable"),
+-    or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`) at a line
+-    start, outside a ``` fence; "cut_off": the last block has no closer (`</tool_call>`, or `</function>` for a bare one),
+-    "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went on: None."""
++    or None when the text does not end in one.  A block opens with `<tool_call>` (or a bare `<function=`, or Muse ATEM
++    `<atem:function_calls>` / `<atem:invoke`) at a line start, outside a ``` fence; "cut_off": the last block has no
++    closer, "unreadable": it closed (the parser read it as no call).  Text after a block's closer means the reply went
++    on: None."""
+     s = text.rstrip()
+     start, reason, end = None, None, len(s)
+     while True:
+         part = s[:end]
+         iw = max((m.start() for m in re.finditer(re.escape(CALL_START), part) if _line_start(part, m.start())), default=-1)
+         ib = max((m.start() for m in re.finditer(re.escape(FUNC_START), part) if _line_start(part, m.start())), default=-1)
++        iac = max((m.start() for m in re.finditer(re.escape(_ATEM_CALLS_START), part) if _line_start(part, m.start())), default=-1)
++        iai = max((m.start() for m in re.finditer(r"<atem:invoke\b", part) if _line_start(part, m.start())), default=-1)
+         bare = ib > iw and (iw < 0 or CALL_END in part[iw:ib])
+         i = ib if bare else iw
++        closer = FUNC_END if bare else CALL_END
++        bare_atem = iai > iac and (iac < 0 or _ATEM_CALLS_END in part[iac:iai])
++        ia = iai if bare_atem else iac
++        if ia > i and (i < 0 or closer in part[i:ia]):
++            i = ia
++            closer = _ATEM_INVOKE_END if bare_atem else _ATEM_CALLS_END
+         if i < 0:
+             break
+         body = part[i:]
+-        closer = FUNC_END if bare else CALL_END
+         k = body.find(closer)
+         if k >= 0 and body[k + len(closer):].strip():
+             break                                       # the block closed and text follows it: not the reply's end
+         closed = k >= 0
+         if reason is None:
+-            reason = "unreadable" if closed or body.endswith(FUNC_END) else "cut_off"
++            reason = "unreadable" if closed or body.endswith(FUNC_END) or body.endswith(_ATEM_INVOKE_END) else "cut_off"
+         elif not closed:
+             break                                       # an unclosed block before the last one: the run starts after it
+         start, end = i, len(part[:i].rstrip())
+@@ -255,8 +267,12 @@ def dead_markup_tail(text: str) -> tuple[int, str] | None:
+ 
+ 
+ def markup_names(text: str) -> list[str]:
+-    """The names written in `<function=NAME>` or JSON `<tool_call>` openers of a piece of text."""
++    """The names written in `<function=NAME>`, `<atem:invoke name="NAME">`, or JSON `<tool_call>` openers of a piece of text."""
+     out = [m.group(1).strip() for m in re.finditer(r"<function=([^<>\n]+?)>", text)]
++    for m in re.finditer(r'<atem:invoke\s+name="?([^"\s>]+)"?', text):
++        name = m.group(1).strip()
++        if name and name not in out:
++            out.append(name)
+     for m in re.finditer(r"<tool_call>\s*\{[^{}]*?\"name\"\s*:\s*\"([^\"\\\n]+)\"", text, re.S):
+         name = m.group(1).strip()
+         if name and name not in out:
+@@ -273,6 +289,14 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
+     hint = f" Did you mean `{near}`?" if near else ""
+     if form == "json":
+         example = f'{CALL_START}\n{{"name": "TOOL_NAME", "arguments": {{"PARAMETER_NAME": "value"}}}}\n{CALL_END}\n'
++    elif form == "muse":
++        example = (
++            ' to=TOOL_NAME<|message|><atem:function_calls>\n'
++            '<atem:invoke name="TOOL_NAME">\n'
++            '<atem:parameter name="PARAMETER_NAME">value</atem:parameter>\n'
++            '</atem:invoke>\n'
++            '</atem:function_calls>\n'
++        )
+     elif form == "inkling":
+         example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
+     elif form == "hy4":
+@@ -288,19 +312,25 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
+ _EMPTY_ENVELOPES = re.compile(r"\s*(?:<tool_call>\s*</tool_call>\s*)+")   # only empty `<tool_call></tool_call>` pairs
+ 
+ 
++_INLINE_CALL_PREFIXES = ("<function=", "<parameter", "<arguments>", "{", "</tool_call>", "</function>")
++
++
+ class ToolMarkupHold:
+     """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
+     (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
+     Unarmed it holds nothing; it always keeps the text it sent, for strata_unread_tool_markup."""
+ 
+-    def __init__(self, armed: bool):
++    def __init__(self, armed: bool, *, allow_inline: bool = False):
+         self.armed = armed
++        self.allow_inline = allow_inline                # Muse/Glimmer: `<|eom|>` separates commentary from a rejected call with no newline
+         self.held: list[Event] = []
++        self.inline_held = False                        # True when the current hold opened mid-line (not at line start)
+         self.text = ""
+-        self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
++        self.closed = False                             # a closer (`</tool_call>` / `</function>` / ATEM closer) is in the held text
+         self.sent: list[str] = []
+         self.prev = ""                                  # the last characters sent (a line start at the reply's start)
+         self.fences = 0                                 # ``` marks sent so far
++        self.line_ticks = 0                             # inline backticks on the current line (outside ``` fences)
+         self.calls = False                              # a tool call came out: the reply does not end in dead markup
+         self.started: set = set()                       # the ids of calls announced (tool_start) ...
+         self.finished: set = set()                      # ... and of those whose final tool_call came
+@@ -310,14 +340,38 @@ class ToolMarkupHold:
+             self.sent.append(ev.text)
+             self.prev = (self.prev + ev.text)[-16:]
+             self.fences += ev.text.count("```")
++            if "\n" in ev.text:
++                tail = ev.text.rsplit("\n", 1)[-1]
++                self.line_ticks = tail.replace("```", "").count("`")
++            else:
++                self.line_ticks += ev.text.replace("```", "").count("`")
+         return ev
+ 
+-    def _opener(self, text: str) -> int:
+-        for m in _MARKUP_OPENER.finditer(text):
+-            seen = self.prev + text[:m.start()]
+-            if _line_start(seen, len(seen)) and (self.fences + text[:m.start()].count("```")) % 2 == 0:
+-                return m.start()
+-        return -1
++    def _opener(self, text: str) -> tuple[int, bool]:
++        pat = _MARKUP_OPENER_MUSE if self.allow_inline else _MARKUP_OPENER
++        for m in pat.finditer(text):
++            prefix = text[:m.start()]
++            if (self.fences + prefix.count("```")) % 2 != 0:
++                continue
++            seen = self.prev + prefix
++            if _line_start(seen, len(seen)):
++                return m.start(), False
++            if not self.allow_inline:
++                continue
++            cur_ticks = (prefix.rsplit("\n", 1)[-1].replace("```", "").count("`")
++                         if "\n" in prefix else self.line_ticks + prefix.replace("```", "").count("`"))
++            if cur_ticks % 2 != 0:
++                continue
++            tok = m.group(0)
++            if tok in (_ATEM_CALLS_START, _ATEM_INVOKE_START):
++                return m.start(), True
++            if tok == CALL_START:
++                rest = text[m.start():]
++                if (text == CALL_START
++                        or rest.startswith(("<tool_call>\n<function=", "<tool_call><function="))
++                        or (seen and seen[-1] in _INLINE_SENTENCE_END)):
++                    return m.start(), True
++        return -1, False
+ 
+     def push(self, evs: list) -> list:
+         out = []
+@@ -331,30 +385,40 @@ class ToolMarkupHold:
+                 continue
+             text = ev.text or ""
+             if not self.held:
+-                p = self._opener(text) if self.armed and text else -1
++                p, is_inline = self._opener(text) if self.armed and text else (-1, False)
+                 if p < 0:
+                     out.append(self._send(ev))
+                     continue
+                 if p:
+                     out.append(self._send(Event("content", text[:p])))
+                 ev, text = Event("content", text[p:]), text[p:]
++                self.inline_held = is_inline
+             self.held.append(ev)
+             self.text += text
++            if self.inline_held and self.text.startswith(CALL_START):
++                after = self.text[len(CALL_START):].lstrip()
++                if after and not any(after.startswith(pfx) or pfx.startswith(after) for pfx in _INLINE_CALL_PREFIXES):
++                    out += self.release()               # mid-line prose mention (`use <tool_call> or ...`), not a call
++                    continue
+             if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
+-                near = self.text[-(len(text) + len(CALL_END)):]
+-                self.closed = CALL_END in near or FUNC_END in near
++                tail_len = len(text) + (len(_ATEM_CALLS_END) if self.allow_inline else len(CALL_END))
++                near = self.text[-tail_len:]
++                self.closed = (CALL_END in near or FUNC_END in near
++                               or (self.allow_inline and (_ATEM_CALLS_END in near or _ATEM_INVOKE_END in near)))
+             if self.closed and text.strip() and dead_markup_tail(self.text) is None:
+                 out += self.release()                   # text after the block: the reply goes on
+         return out
+ 
+     def release(self) -> list:
+-        evs, empty, self.held, self.text, self.closed = self.held, self.calls and _EMPTY_ENVELOPES.fullmatch(self.text), [], "", False
++        evs, empty, self.held, self.inline_held, self.text, self.closed = (
++            self.held, self.calls and _EMPTY_ENVELOPES.fullmatch(self.text), [], False, "", False
++        )
+         if empty:                                       # a real call came out beside it: nothing in it to read, so not answer text
+             return []
+         return [self._send(ev) for ev in evs]
+ 
+     def drop(self) -> str:
+-        text, self.held, self.text, self.closed = self.text, [], "", False
++        text, self.held, self.inline_held, self.text, self.closed = self.text, [], False, "", False
+         return text
+ 
+     def reply_text(self) -> str:
+diff --git a/terminal/serve/test_tool_markup_retry.py b/terminal/serve/test_tool_markup_retry.py
+index fafbf5cba..f358d0f6d 100644
+--- a/terminal/serve/test_tool_markup_retry.py
++++ b/terminal/serve/test_tool_markup_retry.py
+@@ -394,6 +394,87 @@ class JsonAndInklingHoldAndMinFloor(unittest.TestCase):
+         self.assertIsNotNone(done.get("tool_markup_retry"))
+         self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
+ 
++    def test_muse_glimmer_undeclared_tool_after_commentary_retries_without_leak(self):
++        """Muse-Glimmer: commentary ending without newline before rejected ATEM call (`search`) must not leak XML and must retry in ATEM format."""
++        from serve.frontend import MuseOutputParser
++        tok = ByteTokenizer()
++        bad = (
++            " to=self<|message|>Websearch failed. Try rustxng.<|eom|>"
++            " to=commentary<|message|>通常の検索が使えないため、別の調査方法を試します。<|eom|>"
++            ' to=search<|message|><atem:function_calls>\n<atem:invoke name="search">\n'
++            '<atem:parameter name="namespace">rustxng</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
++        )
++        good = (
++            " to=self<|message|>Use pwsh instead.<|eom|>"
++            ' to=pwsh<|message|><atem:function_calls>\n<atem:invoke name="pwsh">\n'
++            '<atem:parameter name="command">echo ok</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
++        )
++        eng = Scripted(tok, [bad, good])
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        svc.muse = True
++        svc.family = "muse"
++        svc.parser_cls = MuseOutputParser
++        evs, done = [], None
++        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
++            if kind == "event":
++                evs.append(payload)
++            elif kind == "done":
++                done = payload
++        calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
++        content = "".join(e.text for e in evs if e.kind == "content")
++        self.assertEqual(calls, [("pwsh", {"command": "echo ok"})])
++        self.assertEqual(content, "通常の検索が使えないため、別の調査方法を試します。")
++        self.assertNotIn("<tool_call>", content)
++        self.assertIsNotNone(done.get("tool_markup_retry"))
++        self.assertEqual(done["tool_markup_retry"]["reason"], "rejected")
++        self.assertEqual(done["tool_markup_retry"]["names"], ["search"])
++        retry_prompt = tok.decode(eng.prompts[1])
++        self.assertIn("<|eot|><|start|>user<|message|>[Strata server]", retry_prompt)
++        self.assertIn("<atem:function_calls>", retry_prompt)
++        self.assertTrue(retry_prompt.endswith("<|eot|><|start|>assistant"))
++
++    def test_muse_glimmer_cutoff_atem_block_retries(self):
++        """Muse-Glimmer: an unclosed `<atem:function_calls>` cut off before EOT is caught and retried."""
++        from serve.frontend import MuseOutputParser
++        tok = ByteTokenizer()
++        bad = ' to=pwsh<|message|><atem:function_calls>\n<atem:invoke name="pwsh">\n<atem:parameter name="command">ls'
++        good = ' to=pwsh<|message|><atem:function_calls>\n<atem:invoke name="pwsh">\n<atem:parameter name="command">ls</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
++        eng = Scripted(tok, [bad, good])
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        svc.muse = True
++        svc.family = "muse"
++        svc.parser_cls = MuseOutputParser
++        evs, done = [], None
++        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
++            if kind == "event":
++                evs.append(payload)
++            elif kind == "done":
++                done = payload
++        self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["pwsh"])
++        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "")
++        self.assertIsNotNone(done.get("tool_markup_retry"))
++        self.assertEqual(done["tool_markup_retry"]["reason"], "cut_off")
++
++    def test_muse_glimmer_inline_prose_mention_not_held(self):
++        """Muse-Glimmer: prose mentioning `<tool_call>` in a sentence stays plain text and does not trigger retry."""
++        from serve.frontend import MuseOutputParser
++        tok = ByteTokenizer()
++        prose = " to=user<|message|>You can use <tool_call> or `<tool_call>` when describing tool markup."
++        eng = Scripted(tok, [prose])
++        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
++        svc.muse = True
++        svc.family = "muse"
++        svc.parser_cls = MuseOutputParser
++        evs, done = [], None
++        for kind, payload in svc.run([1, 2, 3], True, TOOLS, 4000, {}, cancel=mock.MagicMock(is_set=lambda: False), declared_only=True):
++            if kind == "event":
++                evs.append(payload)
++            elif kind == "done":
++                done = payload
++        self.assertEqual("".join(e.text for e in evs if e.kind == "content"),
++                         "You can use <tool_call> or `<tool_call>` when describing tool markup.")
++        self.assertIsNone(done.get("tool_markup_retry"))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

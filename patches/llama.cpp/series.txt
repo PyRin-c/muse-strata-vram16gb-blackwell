@@ -1,0 +1,2 @@
+# llama.cpp patch series (applied in order onto vendor/llama.cpp @ 3aac6b710)
+0001-swa-kv-cache-type.patch

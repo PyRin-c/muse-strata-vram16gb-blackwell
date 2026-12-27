@@ -1,0 +1,16 @@
+# Build & release artifacts (out-of-tree)
+build/
+dist/
+out/
+
+# Python / editors / logs
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.tmp
+*.orig
+*.rej
+.vscode/
+.DS_Store
+Thumbs.db

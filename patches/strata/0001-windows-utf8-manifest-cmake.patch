@@ -1,0 +1,23 @@
+diff --git a/engine/src/glimmer/CMakeLists.txt b/engine/src/glimmer/CMakeLists.txt
+index 205950f14..95b84d5c5 100644
+--- a/engine/src/glimmer/CMakeLists.txt
++++ b/engine/src/glimmer/CMakeLists.txt
+@@ -430,10 +430,14 @@ add_executable(strata-glimmer
+ )
+ if(COMMAND strata_utf8_manifest)
+   strata_utf8_manifest(strata-glimmer)
+-elseif(WIN32 AND STRATA_ENABLE_HIP AND EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
+-  target_link_options(strata-glimmer PRIVATE
+-    "LINKER:/MANIFEST:EMBED"
+-    "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
++elseif(WIN32 AND EXISTS "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
++  if(MSVC)
++    target_sources(strata-glimmer PRIVATE "${_glimmer_engine_root}/cmake/strata-utf8.manifest")
++  else()
++    target_link_options(strata-glimmer PRIVATE
++      "LINKER:/MANIFEST:EMBED"
++      "LINKER:/MANIFESTINPUT:${_glimmer_engine_root}/cmake/strata-utf8.manifest")
++  endif()
+ endif()
+ if(_glimmer_standalone)
+   if(STRATA_ENABLE_HIP)

@@ -1,0 +1,6 @@
+# Strata patch series (applied in order onto vendor/Strata @ 464a7bde8 / v0.2.44)
+0001-windows-utf8-manifest-cmake.patch
+0002-iq2-iq3-fused-tc16-blackwell.patch
+0003-flash-attn-tc-quant-gqa.patch
+0004-ssd-persistent-disk-cache.patch
+0005-muse-tool-markup-retry.patch
