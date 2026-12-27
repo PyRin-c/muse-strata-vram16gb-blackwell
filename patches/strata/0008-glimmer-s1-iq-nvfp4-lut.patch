@@ -1,0 +1,288 @@
+diff --git a/engine/src/glimmer/glimmer_s1_lut.cuh b/engine/src/glimmer/glimmer_s1_lut.cuh
+new file mode 100644
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_s1_lut.cuh
+@@ -0,0 +1,168 @@
++// Experimental IQ2/IQ3 weight conversion for Glimmer SM120 prefill.
++// Included in glimmer_nvfp4_prefill.cuh after the NVFP4 conversion helpers.
++#pragma once
++namespace s1 {
++namespace nvprobe = strata::glimmer::nvfp4lt;
++namespace iq = strata::nemochonk::iq;
++using u8=unsigned char;
++using u32=unsigned int;
++__device__ u32 grids[1792], signs[256];
++__global__ void make_tables(uchar4* lut) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__>=1200)
++  int i=blockIdx.x*blockDim.x+threadIdx.x;
++  if(i<1792){
++    auto v=i<256?iq::c_iq2xxs_grid[i]:(i<768?iq::c_iq2xs_grid[i-256]:iq::c_iq2s_grid[i-768]);
++    u32 mask=0, mx=0;
++    for(int j=0;j<8;j++){
++      int a=(v>>(8*j))&255;
++      u32 code=a==43?2:(a==25?1:0);
++      mask|=code<<(j*4);
++      mx=max(mx,code);
++    }
++    grids[i]=mask|(mx<<2);
++  }
++  if(i<256){
++    unsigned s=0;
++    for(int j=0;j<8;j++) s|=((i>>j)&1u)<<(4*j+3);
++    signs[i]=s;
++  }
++  float d=__half2float(__ushort_as_half(i>>6));
++  float sc=d*(0.5f+float((i>>2)&15))*0.25f;
++  int m=(i&3)==0?8:((i&3)==1?25:43);
++  float scale;
++  unsigned sf=nvprobe::detail::encode_ue4m3(((sc*m)*64.f)*(1.f/6.f),scale);
++  float inv=scale>0?1.f/scale:0.f;
++  unsigned pair=nvprobe::detail::pack_e2m1x2((sc*8.f)*64.f*inv,(sc*25.f)*64.f*inv);
++  unsigned hi=nvprobe::detail::pack_e2m1x2((sc*43.f)*64.f*inv,0.f);
++  lut[i]=make_uchar4(sf,pair&15,(pair>>4)-(pair&15),hi-(pair&15));
++#endif
++}
++__device__ __forceinline__ u32 expand8(u32 grid, uchar4 map, u32 sign) {
++  return ((grid&0x11111111u)*map.z + ((grid>>1)&0x11111111u)*map.w + 0x11111111u*map.y) | sign;
++}
++template<int Q>
++__global__ void remap(const u8* __restrict__ raw, const uchar4* __restrict__ lut, u32* __restrict__ out, u8* __restrict__ sf){
++  constexpr int K=6656,B=Q==16?66:Q==17?74:82, offset=Q==16?0:Q==17?256:768;
++  const int id=blockIdx.x*blockDim.x+threadIdx.x;
++  int r=id/(K/16), kb=id%(K/16), i=kb%16;
++  const u8* p=raw+(id>>4)*B;
++  int d=*reinterpret_cast<const unsigned short*>(p);
++  unsigned a,b,s,t,k;
++  if constexpr(Q==16){
++    unsigned g=nvprobe::detail::ld_u16_u(p+2+(i>>1)*8+(i&1)*2);
++    unsigned st=nvprobe::detail::ld_u32_u(p+6+(i>>1)*8);
++    unsigned tmp=st>>((i&1)*14);
++    a=g&255; b=g>>8; s=iq::c_ksigns_iq2xs[tmp&127]; t=iq::c_ksigns_iq2xs[(tmp>>7)&127]; k=st>>28;
++  }else{
++    k=(p[(Q==17?66:74)+(i>>1)]>>((i&1)*4))&15;
++    if constexpr(Q==17){
++      unsigned u=nvprobe::detail::ld_u16_u(p+2+i*4), v=nvprobe::detail::ld_u16_u(p+4+i*4);
++      a=u&511; b=v&511; s=iq::c_ksigns_iq2xs[u>>9]; t=iq::c_ksigns_iq2xs[v>>9];
++    }else{
++      unsigned h=p[66+(i>>1)]>>((i&1)*4);
++      a=p[2+i*2]|((h&3)<<8); b=p[3+i*2]|(((h>>2)&3)<<8);
++      s=p[34+i*2]; t=p[35+i*2];
++    }
++  }
++  u32 g=grids[offset+a], h=grids[offset+b];
++  unsigned m=max((g>>2)&3,(h>>2)&3);
++  auto map=lut[(d<<6)|(k<<2)|m];
++  reinterpret_cast<uint2*>(out)[id]=make_uint2(expand8(g,map,signs[s]),expand8(h,map,signs[t]));
++  sf[nvprobe::detail::sf_swizzle_off(r,kb,K/16)]=map.x;
++}
++// IQ3: each lookup stores eight 3-bit magnitude codes plus the 8-bit scale.
++__device__ u32 grid3[768];
++template<int Q> __device__ __forceinline__ int amplitude(int j){
++  if constexpr(Q==21) return 1+2*j;
++  return j==7?62:4+8*j;
++}
++template<int Q> __global__ void make3(u32* lut){
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__>=1200)
++  int i=blockIdx.x*blockDim.x+threadIdx.x;
++  if(i<(Q==21?512:256)){
++    u32 v=Q==21?iq::c_iq3s_grid[i]:iq::c_iq3xxs_grid[i];
++    u32 mx=0, packed=0;
++    for(int j=0;j<4;j++){
++      u32 code=((v>>(8*j))&255)>>(Q==21?1:3);
++      mx=max(mx,code);
++      packed|=(3*code)<<(j*5);
++    }
++    grid3[(Q==21?256:0)+i]=packed|(mx<<24);
++  }
++  float d=__half2float(__ushort_as_half(i>>7));
++  int s=(i>>3)&15;
++  float sc=Q==21?d*(1.f+2.f*s):d*(0.5f+s)*0.5f;
++  float scale;
++  u32 sf=nvprobe::detail::encode_ue4m3(((sc*amplitude<Q>(i&7))*64.f)*(1.f/6.f),scale);
++  float inv=scale>0?1.f/scale:0.f;
++  u32 map=sf<<24;
++  for(int j=0;j<8;j+=2){
++    u32 pair=nvprobe::detail::pack_e2m1x2((sc*amplitude<Q>(j))*64.f*inv,(sc*amplitude<Q>(j+1))*64.f*inv);
++    map|=((pair&7)|((pair&112)>>1))<<(3*j);
++  }
++  lut[i]=map;
++#endif
++}
++__device__ __forceinline__ u32 unpack3(u32 g,u32 map) {
++  u32 r=0;
++  #pragma unroll
++  for(int j=0;j<4;j++) r|=((map>>((g>>(j*5))&31))&7)<<(4*j);
++  return r;
++}
++template<int Q,int K>
++__global__ void remap3(const u8* __restrict__ raw, const u32* __restrict__ lut, u32* __restrict__ out, u8* __restrict__ sf){
++  const int id=blockIdx.x*blockDim.x+threadIdx.x;
++  const u8* p=raw+(id>>4)*(Q==21?110:98);
++  int d=*reinterpret_cast<const unsigned short*>(p),i=id&15;
++  unsigned s,t,k,h=0;
++  if constexpr(Q==21){
++    h=p[66+(i>>1)]>>((i&1)*4);
++    s=p[74+2*i]; t=p[75+2*i];
++    k=(p[106+(i>>2)]>>((i&2)*2))&15;
++  }else{
++    unsigned st=nvprobe::detail::ld_u32_u(p+66+(i>>1)*4);
++    unsigned signs2=st>>((i&1)*14);
++    s=iq::c_ksigns_iq2xs[signs2&127];t=iq::c_ksigns_iq2xs[(signs2>>7)&127];k=st>>28;
++  }
++  u32 g[4],mx=0;
++  #pragma unroll
++  for(int j=0;j<4;j++){
++    int ix=p[2+4*i+j]+(((h>>j)&1)<<8);
++    g[j]=grid3[(Q==21?256:0)+ix];
++    mx=max(mx,g[j]>>24);
++  }
++  const u32 map=lut[(d<<7)|(k<<3)|mx];
++  reinterpret_cast<uint2*>(out)[id]=make_uint2(unpack3(g[0],map)|(unpack3(g[1],map)<<16)|signs[s],
++       unpack3(g[2],map)|(unpack3(g[3],map)<<16)|signs[t]);
++  sf[nvprobe::detail::sf_swizzle_off(id/(K/16),id%(K/16),K/16)]=map>>24;
++}
++
++inline cudaError_t init(uchar4* table, cudaStream_t stream) {
++    make_tables<<<2048,256,0,stream>>>(table);
++    make3<18><<<4096,256,0,stream>>>(reinterpret_cast<u32*>(table)+(1<<19));
++    make3<21><<<4096,256,0,stream>>>(reinterpret_cast<u32*>(table)+(1<<19)+(1<<20));
++    return cudaGetLastError();
++}
++inline bool convert(int qt,const void* raw,int row,int rows,int K,u8* dst,u8* sf,
++                    const uchar4* table,cudaStream_t stream) {
++    const auto* src=static_cast<const u8*>(raw)+size_t(row)*detail::row_bytes_for_qtype(qt,K);
++    const auto blocks=rows*K/4096;
++    auto* out=reinterpret_cast<u32*>(dst);
++    const auto* map3=reinterpret_cast<const u32*>(table)+(1<<19)+(qt==21?(1<<20):0);
++    switch(qt) {
++        case 16: remap<16><<<blocks,256,0,stream>>>(src,table,out,sf); break;
++        case 17: remap<17><<<blocks,256,0,stream>>>(src,table,out,sf); break;
++        case 22: remap<22><<<blocks,256,0,stream>>>(src,table,out,sf); break;
++#define S1_IQ3(Q) case Q: \
++            if (K==4096) remap3<Q,4096><<<blocks,256,0,stream>>>(src,map3,out,sf); \
++            else if (K==6656) remap3<Q,6656><<<blocks,256,0,stream>>>(src,map3,out,sf); \
++            else if (K==19968) remap3<Q,19968><<<blocks,256,0,stream>>>(src,map3,out,sf); \
++            else return false; break
++        S1_IQ3(18);
++        S1_IQ3(21);
++#undef S1_IQ3
++        default: return false;
++    }
++    return cudaGetLastError()==cudaSuccess;
++}
++} // namespace s1
+diff --git a/engine/src/glimmer/glimmer_model.hpp b/engine/src/glimmer/glimmer_model.hpp
+--- a/engine/src/glimmer/glimmer_model.hpp
++++ b/engine/src/glimmer/glimmer_model.hpp
+@@ -83,6 +83,7 @@
+     uint8_t* d_nvfp4_sf  = nullptr; // Blackwell load-time pre-repacked 128x4 swizzled UE4M3 [N_pad128, kb16_pad]
+     int nvfp4_kb16_pad = 0;
+     bool nvfp4_prepacked = false;
++    bool s1_iq_eligible = false;
+     void*  d_repack = nullptr;      // Optional evictable GPU shadow tile (RepackR4Block) for lossless IQ* acceleration
+     size_t repack_bytes = 0;
+     int    repack_mode = -1;        // -1 = none, 0..5 = r4::RepackR4Mode
+@@ -367,6 +368,20 @@
+         (void)tiles70_on;
+ #endif
+         m.bytes = raw.size();
++        // Only validated V5 shapes with nonnegative FP16 scale bits in [0,8192).
++        const char* s1 = std::getenv("GLIMMER_S1_LUT");
++        if (s1 && std::strcmp(s1,"1")==0) {
++            const bool iq2 = qt == 16 || qt == 17 || qt == 22;
++            const bool iq3 = qt == 18 || qt == 21;
++            const bool valid = (n_in == 6656 && (n_out == 19968 || n_out == 4096)) ||
++                               (iq3 && n_out == 6656 && (n_in == 19968 || n_in == 4096));
++            if ((iq2 || iq3) && valid) {
++                const size_t stride = qt==16 ? 66 : qt==17 ? 74 : qt==22 ? 82 : qt==18 ? 98 : 110;
++                m.s1_iq_eligible = raw.size() == size_t(n_in)*n_out/256*stride;
++                for (size_t k=1; m.s1_iq_eligible && k<raw.size(); k+=stride)
++                    if (raw[k] >= 32) m.s1_iq_eligible = false;
++            }
++        }
+         m.d_ptr = gpu_alloc_upload(dev, raw.data(), raw.size());
+         return m;
+     }
+diff --git a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+--- a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
++++ b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+@@ -1667,13 +1667,17 @@
+ #endif
+ }
+
++#if GLIMMER_NVFP4LT_HAS_TOOLKIT
++#include "glimmer_s1_lut.cuh"
++#endif
++
+ inline bool run_tiled_gemm(NvFp4PlanCache& cache, cublasLtHandle_t lt, void* lt_ws, size_t lt_ws_bytes,
+                            int qtype, const void* raw_w, float nvfp4_scale,
+                            const uint8_t* a_fp4, const uint8_t* a_sf,
+                            float* y_f32, int T, int N, int K,
+                            uint8_t* tile_pool, size_t panel_bytes, cudaStream_t stream,
+                            const float* d_act_scale = nullptr,
+-                           size_t total_pool_bytes = 0u) {
++                           size_t total_pool_bytes = 0u, const uchar4* s1_table = nullptr) {
+ #if GLIMMER_NVFP4LT_HAS_TOOLKIT
+     if (!lt || !raw_w || !a_fp4 || !a_sf || !y_f32 || !tile_pool) return false;
+     if (T <= 0 || N <= 0 || K < 32 || (N & 15) != 0 || (K & 31) != 0) return false;
+@@ -1744,7 +1748,10 @@
+         uint8_t* w_fp4 = panel;
+         uint8_t* w_sf = panel + fp4_b;
+
+-        if (!dequant_tile_to_nvfp4_lt(qtype, raw_w, row0, tile_n, K, w_fp4, w_sf, stream)) {
++        if (s1_table && (tile_n & 127) == 0) {
++            if (!s1::convert(qtype,raw_w,row0,tile_n,K,w_fp4,w_sf,s1_table,stream))
++                throw std::runtime_error("S1 weight conversion failed");
++        } else if (!dequant_tile_to_nvfp4_lt(qtype, raw_w, row0, tile_n, K, w_fp4, w_sf, stream)) {
+             return false;
+         }
+         if (T_al > 0) {
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1099,6 +1099,8 @@
+     ada_sm89::Fp8LtAdaPlanCache fp8_ada_cache;
+     mxfp8::MxFp8PlanCache mxfp8_cache;
+     nvfp4lt::NvFp4PlanCache nvfp4_cache;
++    uchar4* s1_table = nullptr;
++    uint64_t s1_calls = 0;
+
+     // Dynamic tile dequantization pool (32 MiB tight GPUs, 96-160 MiB single-shot full-matrix Blackwell)
+     uint8_t* tile_deq_buf = nullptr;
+@@ -1240,6 +1242,8 @@
+         fp8_cache.clear();
+         fp8_ada_cache.clear();
+         mxfp8_cache.clear();
++        if (s1_table) std::fprintf(stderr,"[s1] completed eligible projections: %llu\n",
++                                   static_cast<unsigned long long>(s1_calls));
+         nvfp4_cache.clear();
+         ev_emb_h2d.reset();
+         ev_tok_h2d.reset();
+@@ -2950,6 +2954,16 @@
+             }
+             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
+             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
++#if GLIMMER_NVFP4LT_HAS_TOOLKIT
++            const char* s1 = std::getenv("GLIMMER_S1_LUT");
++            if (s1 && std::strcmp(s1,"1")==0 && use_nvfp4_prefill && w.sm_major==12 &&
++                w.sm_minor==0 && model.num_gpus==1 && parallel_slots==1) {
++                w.s1_table = w.alloc<uchar4>((10u<<20)/sizeof(uchar4));
++                GLIMMER_CUDA_CHECK(nvfp4lt::s1::init(w.s1_table,w.stream));
++                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
++                std::fprintf(stderr,"[s1] enabled 10 MiB IQ2/IQ3 table\n");
++            }
++#endif
+             if ((mxfp8::available(w.sm_major, w.sm_minor) || nvfp4lt::available(w.sm_major, w.sm_minor)) &&
+                 use_fp8_prefill) {
+                 const size_t sf_bytes = std::max(
+@@ -4411,7 +4425,9 @@
+                             qt, mat.d_ptr, nvfp4_s, a_nvfp4, w.mxfp8_act_sf,
+                             y_f32, T, N, K, w.tile_deq_buf, w.tile_deq_panel_bytes,
+                             w.stream, w.nvfp4_act_has_dyn_scale ? w.d_act_scale : nullptr,
+-                            w.tile_deq_pool_bytes)) {
++                            w.tile_deq_pool_bytes,
++                             (T >= 512 && mat.s1_iq_eligible) ? w.s1_table : nullptr)) {
++                if (T >= 512 && w.s1_table && mat.s1_iq_eligible) ++w.s1_calls;
+                 return;
+             }
+         }

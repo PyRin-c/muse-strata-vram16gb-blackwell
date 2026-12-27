@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0007)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0008)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -111,6 +111,7 @@ muse-strata-vram16gb-blackwell/
 4. **`0004-ssd-persistent-disk-cache.patch`** — Automatic & explicit `.glmkv` SSD persistent KV prompt cache (`glimmer_disk_cache.hpp`, `--disk-cache-dir`, `--disk-cache-max-mib`, `--disk-cache-min-tokens`, `save_session_file`/`restore_session_file`) for C1 solo mode.
 5. **`0005-muse-tool-markup-retry.patch`** — `MuseOutputParser` inline tool-markup retry support in `terminal/serve` (25/25 unit tests passing).
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — Fixes 135K Suffix history silent freeze (`kGenReserve = 16384` + safe sliding-window compaction), overlaps CPU SAM construction asynchronously with GPU prefill, adds DFlash-2 cooperative Wide-32/64 promotion gating & miss cooldown, and separates `suffix_offered`/`suffix_accepted` stats.
+8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
 7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Adds asymmetric Global KV format `--kv nvfp4_v2` (`K=NVFP4` 144 B/tok + `V=asymmetric 2-bit block-128` 72 B/tok = 216 B/layer/tok, saving `-0.914 GiB` at 1M across FlashAttention, Split-K TC, Paged Decode, and `.glmkv` SSD disk cache) plus `>512K`-only workspace caps (`chunk=512`, `solo_logit_cap=32`, `tile_deq_pool=32 MiB`, total `-1.15 GiB` at 1M with zero impact on `<=512K`).
 
 ### `patches/llama.cpp/`
