@@ -12,10 +12,10 @@ Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git 
 
 ## Quick Start (Full-Kit Launchers)
 
-Two ready-to-use root launchers are provided for both Windows and Linux — **1M (`serve_1m`)** and **512K (`serve_512k`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
+Two ready-to-use root launchers are provided for both Windows and Linux — **512K (`serve_512k`, recommended)** and **1M (`serve_1m`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
 
-- **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (recommended; pass `-NoDraft` / `--no-draft` when feeding >512K–1M tokens on a Windows desktop)
-- **`serve_512k`** (`524,288`): 512K context — fits full 512K + DFlash-2 in `12.98 GiB` (`~1.3 GiB` free VRAM headroom)
+- **`serve_512k`** (`524,288` — **Recommended**): Fits full 512K + DFlash-2 in `12.98 GiB` (`~1.3 GiB` free VRAM headroom on Windows desktop) for rock-solid speed across 0–512K (`213.5 t/s` @ 128K / `145.0 t/s` @ 256K / `102.0 t/s` @ 512K)
+- **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (pass `-NoDraft` / `--no-draft` when feeding >512K–1M tokens on a Windows desktop; further VRAM optimizations for full 1M + DFlash-2 are planned in upcoming patches)
 - **Shared Defaults (All ON out of the box)**: **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, `prefill-chunk = 1024`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
@@ -27,20 +27,20 @@ git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.
 cd muse-strata-vram16gb-blackwell
 
 # 2. Apply patches -> build -> download models -> launch OpenAI-compatible server (http://127.0.0.1:8080)
-.\serve_1m.ps1 -Build -Download      # Full 1M context
-# .\serve_512k.ps1 -Build -Download  # 512K context
+.\serve_512k.ps1 -Build -Download            # 512K context (recommended: full DFlash-2 headroom)
+# .\serve_1m.ps1 -Build -Download -NoDraft   # Full 1M context (Windows >512K-1M input)
 ```
 
 Subsequent launches (once built and downloaded) and shutdown:
 
 ```powershell
-.\serve_1m.ps1                       # Full 1M launch (SSD persistent cache & xhigh ON by default)
-.\serve_512k.ps1                     # 512K launch
+.\serve_512k.ps1                     # Recommended 512K launch (SSD persistent cache, xhigh, DFlash-2 all ON)
+.\serve_1m.ps1 -NoDraft              # Full 1M launch (for >512K actual input on Windows)
 .\stop_server.ps1                    # Gracefully stop only this repo's server & free VRAM
 
 # Optional overrides: disable SSD cache / adjust effort / 256K llama.cpp engine
-.\serve_1m.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
-.\serve_1m.ps1 -Engine llama -Ctx 262144
+.\serve_512k.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
+.\serve_512k.ps1 -Engine llama -Ctx 262144
 ```
 
 ### Linux (Bash / CUDA 12.8+ / CMake)
@@ -49,10 +49,10 @@ Subsequent launches (once built and downloaded) and shutdown:
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
-./serve_1m.sh --build --download      # Full 1M context
-# ./serve_512k.sh --build --download  # 512K context
-# ./stop_server.sh                    # Gracefully stop only this repo's server & free VRAM
+chmod +x ./serve_512k.sh ./serve_1m.sh ./stop_server.sh
+./serve_512k.sh --build --download           # 512K context (recommended)
+# ./serve_1m.sh --build --download           # Full 1M context
+# ./stop_server.sh                           # Gracefully stop only this repo's server & free VRAM
 ```
 
 ---

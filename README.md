@@ -12,10 +12,10 @@
 
 ## クイックスタート（フルキット起動）
 
-ルート直下に **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** と **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
+ルート直下に **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)・推奨）** と **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
 
-- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（推奨。Windows デスクトップ上で 512K 超〜1M 実入力時は `-NoDraft` / `--no-draft` 推奨）
-- **`serve_512k`** (`524,288`): 512K コンテキスト・DFlash-2 併用でも 512K 満杯時 `12.98 GiB`（空き `~1.3 GiB`）で安定高速稼働
+- **`serve_512k`** (`524,288`・**推奨**): DFlash-2 併用でも 512K 満杯時 `12.98 GiB`（Windows デスクトップ込みで空き `~1.3 GiB`）に収まり、0〜512K 全域で安定高速稼働（128K `213.5 t/s` / 256K `145.0 t/s` / 512K `102.0 t/s`）
+- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（Windows デスクトップ上で 512K 超〜1M を実入力する場合は `-NoDraft` / `--no-draft` 推奨。1M + DFlash-2 全乗せ時のさらなる省メモリ最適化は今後のアップデートで検証予定）
 - **共通デフォルト設定**: **SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・`prefill-chunk = 1024`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
 - **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
@@ -27,20 +27,20 @@ git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.
 cd muse-strata-vram16gb-blackwell
 
 # 2. パッチ適用 → ビルド → モデル自動取得 → OpenAI 互換サーバー起動 (http://127.0.0.1:8080)
-.\serve_1m.ps1 -Build -Download      # 1M コンテキストで起動
-# .\serve_512k.ps1 -Build -Download  # 512K コンテキストで起動
+.\serve_512k.ps1 -Build -Download            # 512K コンテキストで起動（推奨・DFlash-2 全乗せ安定）
+# .\serve_1m.ps1 -Build -Download -NoDraft   # 1M コンテキストで起動（Windows 実 1M 入力時）
 ```
 
 2 回目以降の起動（ビルド・ダウンロード済みの場合）と停止：
 
 ```powershell
-.\serve_1m.ps1                       # フル 1M 起動（SSD 永続キャッシュ・xhigh 等すべて既定 ON）
-.\serve_512k.ps1                     # 512K 省メモリ起動
+.\serve_512k.ps1                     # 512K 推奨起動（SSD 永続キャッシュ・xhigh・DFlash-2 すべて既定 ON）
+.\serve_1m.ps1 -NoDraft              # フル 1M 起動（512K 超実入力向け）
 .\stop_server.ps1                    # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
 
 # オプション例: SSD キャッシュ無効化 / 推論エフォート変更 / 256K llama.cpp モード
-.\serve_1m.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
-.\serve_1m.ps1 -Engine llama -Ctx 262144
+.\serve_512k.ps1 -NoDiskCache -ReasoningEffort low -Port 8080
+.\serve_512k.ps1 -Engine llama -Ctx 262144
 ```
 
 ### Linux (Bash / CUDA 12.8+ / CMake)
@@ -49,10 +49,10 @@ cd muse-strata-vram16gb-blackwell
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
-./serve_1m.sh --build --download      # 1M コンテキストで起動
-# ./serve_512k.sh --build --download  # 512K コンテキストで起動
-# ./stop_server.sh                    # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
+chmod +x ./serve_512k.sh ./serve_1m.sh ./stop_server.sh
+./serve_512k.sh --build --download           # 512K コンテキストで起動（推奨）
+# ./serve_1m.sh --build --download           # 1M コンテキストで起動
+# ./stop_server.sh                           # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
 ```
 
 ---
