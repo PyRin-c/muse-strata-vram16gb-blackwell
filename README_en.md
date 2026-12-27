@@ -14,8 +14,8 @@ Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git 
 
 Two ready-to-use root launchers are provided for both Windows and Linux — **1M (`serve_1m`)** and **512K (`serve_512k`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
 
-- **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (recommended)
-- **`serve_512k`** (`524,288`): 512K context with extra free VRAM headroom for desktop multitasking
+- **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (recommended; pass `-NoDraft` / `--no-draft` when feeding >512K–1M tokens on a Windows desktop)
+- **`serve_512k`** (`524,288`): 512K context — fits full 512K + DFlash-2 in `12.98 GiB` (`~1.3 GiB` free VRAM headroom)
 - **Shared Defaults (All ON out of the box)**: **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, `prefill-chunk = 1024`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
@@ -61,13 +61,16 @@ chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
 
 Measured on Windows 11 x64, RTX 5080 16 GB, Meta DFlash-2 (`Q4_K`, `--host-selector 1`), 50-layer CPU Vision (`Q8_0`), `--kv nvfp4 --kv-swa q8_0 --elastic 1 --kv-init 65536 --prefill-chunk 1024 --suffix 1`:
 
-| Workload | Upstream Stock Strata v0.2.44 (`--suffix 1`) | **Patched `0001–0006` (`--suffix 1`)** | Improvement |
+| Workload | Upstream Stock Strata v0.2.44 (`--suffix 1`) | **Patched `0001–0006` (`--suffix 1`)** | Improvement / Notes |
 |---|---:|---:|---|
-| **128K 5-Task Recall / Avg Decode** | `107.2 t/s` (`niah 2/3`) | **`100% (5/5)` / `213.5 t/s` (peak `299.5 t/s`)** | Major decode speedup & 100% recall |
-| **128K Prefill / Prefix Cache Hit TTFT** | `3,297 t/s` | **`3,412 t/s` / `0.029s` (`1,289x`)** | Faster PP + instant warm TTFT |
-| **256K 5-Task Recall / Avg Decode** | — | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s` (peak `192.9`)** | `15.1 GiB` peak VRAM |
-| **Code-Editing Verbatim Copy (`1,092 tok`)** | — | **`594.5 t/s`** (`--suffix 0`: `527.6 t/s`) | **`+12.7%`** via Wide-32/64 promotion |
-| **1M (`1,048,576`) Startup Allocation** | `11.60 GiB` | **`11.28 GiB` (`13/13` GPU, `0.0 MiB` spill, `1,813 MiB` free)** | Zero-VRAM fused IQ memory savings |
+| **128K 5-Task Recall / Prefill / Decode** | `107.2 t/s` (`niah 2/3`) / `3,297 pp/s` | **`100% (5/5)` / `3,412 pp/s` / `213.5 t/s` (peak `299.5`)** | Prefix Cache `0.029s` (`1,289x`), peak `14.2 GiB` |
+| **256K 5-Task Recall / Prefill / Decode** | *(not measured)* | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s` (peak `192.9`)** | Prefix Cache `0.036s` (`2,955x`), peak `15.1 GiB` |
+| **512K 5-Task Recall / Prefill / Decode** | *(not measured)* | **`80% (4/5)` `*1` / `1,604 pp/s` / `102.0 t/s` (peak `138.4`)** | Prefix Cache `0.048s` (`6,771x`), peak `14.7 GiB` |
+| **1M (`1,046K` actual, `-NoDraft`)** | *(not measured)* | **NIAH `2/3` `*1` / `929.5 pp/s` / `32.5 t/s` (`33.9`)** | Prefix Cache `1.004s` (`1,121x`), peak `14.7 GiB` (`13/13` GPU) |
+| **Code-Editing Verbatim Copy (`1,092 tok`)** | *(not measured)* | **`594.5 t/s`** (`--suffix 0`: `527.6 t/s`) | **`+12.7%`** via Wide-32/64 promotion |
+| **1M (`1,048,576`) Startup Allocation** | `11.60 GiB` | **`11.28 GiB` (`13/13` GPU, `0.0 MiB` spill, `1,813 MiB` free)** | Zero-VRAM fused IQ savings (full `--elastic 0`: `13.09 GiB` `-NoDraft` / `14.68 GiB` w/ DFlash) |
+
+*(Note: `*1` At 512K, `NoLiMa`/`RULER-VT`/`RULER-AGG`/`MRCR` all scored `100%`; both 512K and 1M `NIAH` reached the shared `max_tokens=256` cap mid-answer (`finish_reason=length`, `2/3`). On a Windows desktop, pass `-NoDraft` when feeding >512K–1M tokens to prevent WDDM shared-memory paging.)*
 
 ---
 

@@ -14,8 +14,8 @@
 
 ルート直下に **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** と **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
 
-- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（推奨）
-- **`serve_512k`** (`524,288`): 512K コンテキスト・他アプリ併用向けに VRAM 余力を広く確保
+- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（推奨。Windows デスクトップ上で 512K 超〜1M 実入力時は `-NoDraft` / `--no-draft` 推奨）
+- **`serve_512k`** (`524,288`): 512K コンテキスト・DFlash-2 併用でも 512K 満杯時 `12.98 GiB`（空き `~1.3 GiB`）で安定高速稼働
 - **共通デフォルト設定**: **SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・`prefill-chunk = 1024`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
 - **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
@@ -61,13 +61,16 @@ chmod +x ./serve_1m.sh ./serve_512k.sh ./stop_server.sh
 
 測定環境: Windows 11 x64 / RTX 5080 16 GB / Meta DFlash-2 (`Q4_K`, `--host-selector 1`) / 50 層 CPU Vision (`Q8_0`) / `--kv nvfp4 --kv-swa q8_0 --elastic 1 --kv-init 65536 --prefill-chunk 1024 --suffix 1`
 
-| ワークロード | 上流 Stock Strata v0.2.44 (`--suffix 1`) | **本リポジトリ適用版 (`0001–0006`, `--suffix 1`)** | 改善点 |
+| ワークロード | 上流 Stock Strata v0.2.44 (`--suffix 1`) | **本リポジトリ適用版 (`0001–0006`, `--suffix 1`)** | 改善点・詳細 |
 |---|---:|---:|---|
-| **128K 長文 5 タスク正解率 / 平均 Decode** | `107.2 t/s` (`niah 2/3`) | **`100% (5/5)` / `213.5 t/s`（最高 `299.5 t/s`）** | Decode 大幅高速化＆100% 回復 |
-| **128K Prefill / Prefix Cache Hit TTFT** | `3,297 t/s` | **`3,412 t/s` / `0.029 秒`（`1,289 倍`）** | 高速 Prefill＋即時キャッシュ応答 |
-| **256K 長文 5 タスク正解率 / 平均 Decode** | — | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s`（最高 `192.9`）** | Peak VRAM `15.1 GiB` |
-| **コード編集コピー負荷 (`1,092 tok`)** | — | **`594.5 t/s`**（`--suffix 0`: `527.6 t/s`） | Wide-32/64 昇格で **`+12.7%`** |
-| **1M (`1,048,576`) 起動時 VRAM** | `11.60 GiB` | **`11.28 GiB`（`13/13` GPU・スピル `0.0 MiB`・空き `1,813 MiB`）** | Zero-VRAM IQ 融合による省メモリ |
+| **128K 5 タスク正解率 / Prefill / Decode** | `107.2 t/s` (`niah 2/3`) / `3,297 pp/s` | **`100% (5/5)` / `3,412 pp/s` / `213.5 t/s`（最高 `299.5`）** | Prefix Cache `0.029s` (`1,289x`), Peak `14.2 GiB` |
+| **256K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s`（最高 `192.9`）** | Prefix Cache `0.036s` (`2,955x`), Peak `15.1 GiB` |
+| **512K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`80% (4/5)` `*1` / `1,604 pp/s` / `102.0 t/s`（最高 `138.4`）** | Prefix Cache `0.048s` (`6,771x`), Peak `14.7 GiB` |
+| **1M (`1,046K` 実入力, `-NoDraft`)** | *(未計測)* | **NIAH `2/3` `*1` / `929.5 pp/s` / `32.5 t/s`（`33.9`）** | Prefix Cache `1.004s` (`1,121x`), Peak `14.7 GiB` (`13/13` GPU) |
+| **コード編集コピー負荷 (`1,092 tok`)** | *(未計測)* | **`594.5 t/s`**（`--suffix 0`: `527.6 t/s`） | Wide-32/64 昇格で **`+12.7%`** |
+| **1M (`1,048,576`) 起動時 VRAM** | `11.60 GiB` | **`11.28 GiB`（`13/13` GPU・スピル `0.0 MiB`・空き `1,813 MiB`）** | Zero-VRAM IQ 融合による省メモリ（`--elastic 0` フル確保時は `-NoDraft` `13.09 GiB` / DFlash 付 `14.68 GiB`） |
+
+*(※ `*1` 512K は `NoLiMa`/`RULER-VT`/`RULER-AGG`/`MRCR` の 4 タスク全問正解。512K・1M の `NIAH` は `glimmer-bench` 共通の `max_tokens=256` 上限に思考＋回答が到達して途中切れのため `2/3`。Windows デスクトップ上で 512K 超〜1M を実入力する場合は WDDM ページング回避のため `-NoDraft` を推奨します)*
 
 ---
 
