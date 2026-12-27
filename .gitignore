@@ -1,7 +1,9 @@
-# Build & release artifacts (out-of-tree)
+# Build, model & cache artifacts (out-of-tree)
 build/
 dist/
 out/
+models/
+kv_cache/
 huggingface/
 
 # Python / editors / logs
