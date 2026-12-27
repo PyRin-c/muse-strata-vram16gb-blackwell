@@ -29,6 +29,7 @@ muse-strata-vram16gb-blackwell/
 3. **`0003-flash-attn-tc-quant-gqa.patch`** — Quantized Global KV GQA-shared FlashAttention-2 prefill kernels (`k_flash_prefill_gqa16_tc_quant_gqa`: 256-row 8-head / 128-row 4-head tiles for `NVFP4`, `Q4_1`, `Q8_0`) plus alignment guards.
 4. **`0004-ssd-persistent-disk-cache.patch`** — Automatic & explicit `.glmkv` SSD persistent KV prompt cache (`glimmer_disk_cache.hpp`, `--disk-cache-dir`, `--disk-cache-max-mib`, `--disk-cache-min-tokens`, `save_session_file`/`restore_session_file`) for C1 solo mode.
 5. **`0005-muse-tool-markup-retry.patch`** — `MuseOutputParser` inline tool-markup retry support in `terminal/serve`.
+6. **`0006-suffix-1m-dflash-cooperative.patch`** — Fixes 135K Suffix history silent freeze (`kGenReserve = 16384` + safe sliding-window compaction), overlaps CPU SAM construction asynchronously with GPU prefill, adds DFlash-2 cooperative Wide-32/64 promotion gating & miss cooldown, and separates `suffix_offered`/`suffix_accepted` stats.
 
 ### `patches/llama.cpp/`
 1. **`0001-swa-kv-cache-type.patch`** — Adds `--cache-type-k-swa` and `--cache-type-v-swa` to decouple Sliding Window Attention (SWA) KV quantization from Global Attention KV quantization (e.g., SWA `q8_0` + Global `q4_0`).

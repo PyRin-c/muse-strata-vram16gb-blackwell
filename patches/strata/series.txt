@@ -4,3 +4,4 @@
 0003-flash-attn-tc-quant-gqa.patch
 0004-ssd-persistent-disk-cache.patch
 0005-muse-tool-markup-retry.patch
+0006-suffix-1m-dflash-cooperative.patch

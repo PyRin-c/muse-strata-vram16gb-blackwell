@@ -1,0 +1,379 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 667f6e579..f47973ac4 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -61,6 +61,7 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
++#include <future>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -9311,6 +9312,30 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
+         : 0;
+ 
++    // Overlap CPU Suffix Automaton construction with GPU prefill so 128K-1M prompts incur zero
++    // synchronous SAM-build stall after t_dec_start.
++    const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
++    const std::vector<int32_t>& suf_seed =
++        (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
++            ? *penalty_prompt_override
++            : prompt_ids;
++    std::future<void> suffix_init_future;
++    struct SuffixInitGuard {
++        std::future<void>* fut = nullptr;
++        ~SuffixInitGuard() {
++            if (fut && fut->valid()) {
++                try { fut->wait(); } catch (...) {}
++            }
++        }
++    } suffix_init_guard{&suffix_init_future};
++    bool suffix_async_started = false;
++    if (suffix_active && suf_seed.size() >= 4096u) {
++        suffix_init_future = std::async(std::launch::async, [this, &suf_seed]() {
++            impl_->suffix.reset(suf_seed);
++        });
++        suffix_async_started = true;
++    }
++
+     int chunk_cap = impl_->solo_prefill_chunk_cap();
+     if (impl_->model.num_gpus == 2 && !impl_->paged_batch_active &&
+         impl_->ws[0].sm_major == 8 && impl_->ws[0].sm_minor == 6) {
+@@ -9463,6 +9488,16 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         }
+     }
+ 
++    // Finalize Suffix Automaton BEFORE starting decode timer (overlapped async build is already done on long prompts).
++    if (suffix_active) {
++        if (suffix_async_started) {
++            if (suffix_init_future.valid()) suffix_init_future.get();
++            impl_->suffix.commit(1, &tok, -1);
++        } else {
++            impl_->suffix.reset(suf_seed, tok);
++        }
++    }
++
+     const double t_dec_start = now_sec();
+     if (impl_->prof_ops && impl_->model.num_gpus == 1) {
+         for (auto& s : impl_->op_stats) s = {};
+@@ -9472,15 +9507,6 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+     }
+     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
+ 
+-    // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
+-    const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
+-    if (suffix_active) {
+-        const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+-                                   ? *penalty_prompt_override
+-                                   : prompt_ids;
+-        impl_->suffix.reset(suf_seed, tok);
+-    }
+-
+     auto emit_one_width1 = [&](bool capture_taps) -> bool {
+         impl_->ensure_kv_mapped(pos + 1);
+         impl_->forward_target(&tok, 1, pos,
+@@ -9546,10 +9572,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+             bool from_suffix = false;
+             SuffixPeekResult sp{};
+             const int max_allowed_width = std::min(rem_ctx, max_wide_w);
+-            if (suffix_active && max_allowed_width >= 2) {
++            if (suffix_active && max_allowed_width >= 2 && impl_->suffix.miss_cooldown() == 0) {
+                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
+             }
+-            if (sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
++            // DFlash-cooperative gating: only promote to non-graph Wide-32/64 AFTER an in-graph
++            // W<=16 Suffix round proves sustained verbatim copy (wide_promoted && locked cursor).
++            const bool allow_wide = impl_->suffix.wide_promoted() && sp.from_cursor;
++            if (allow_wide && sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+                 // Wide-64 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
+                 draft_ids.resize(64u);
+                 draft_ids[0] = tok;
+@@ -9561,7 +9590,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                 for (int i = copy_n; i < 63; ++i) draft_ids[static_cast<size_t>(1 + i)] = pad_tok;
+                 from_suffix = true;
+                 ++stats.suffix_rounds;
+-            } else if (sp.can_wide32() && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
++            } else if (allow_wide && sp.can_wide32() && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+                 // Wide-32 linear suffix fast path (skips DFlash-2 draft; syncs DFlash-2 taps after verify).
+                 draft_ids.resize(32u);
+                 draft_ids[0] = tok;
+@@ -9575,8 +9604,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                 ++stats.suffix_rounds;
+             } else if (sp.has_draft()) {
+                 const int w_suf = SuffixDrafter::adaptive_width(
+-                    1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
+-                const bool high_conf = sp.from_cursor || sp.matched_ctx_len >= 4 || (sp.from_gen && sp.draft_len >= 7);
++                    1 + sp.draft_len, std::min(rem_ctx, df_verify_w));
++                const int min_prompt_ctx = (impl_->suffix.history_size() >= 16384u) ? 6 : 5;
++                const bool high_conf = sp.from_cursor ||
++                                       (sp.from_gen && sp.matched_ctx_len >= 4 && sp.draft_len >= 7) ||
++                                       (!sp.from_gen && sp.matched_ctx_len >= min_prompt_ctx && sp.draft_len >= 6);
+                 if (w_suf >= 4 && high_conf) {
+                     draft_ids.resize(static_cast<size_t>(w_suf));
+                     draft_ids[0] = tok;
+@@ -9732,7 +9764,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                     verified = impl_->verify_tokens_leviathan(W, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
+                 }
+             }
+-            if (from_suffix) stats.suffix_accepted += accepted;
++            if (from_suffix) {
++                // suffix_accepted / suffix_offered are accounted via retained_accepted / offer_cap below.
++            }
+ 
+             const double t2 = prof ? now_sec() : 0.0;
+             const int commit_n = accepted + 1;
+@@ -9773,14 +9807,18 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+             }
+             stats.drafts_offered += offer_cap;
+             stats.drafts_accepted += retained_accepted;
++            if (from_suffix) {
++                stats.suffix_offered += offer_cap;
++                stats.suffix_accepted += retained_accepted;
++            }
+             if (suffix_active && !step_tokens.empty()) {
+-                const int next_cur = (from_suffix && accepted >= 1 && sp.tentative_cursor >= 0)
++                const int next_cur = (from_suffix && accepted >= 4 && sp.tentative_cursor >= 0)
+                                          ? (sp.tentative_cursor + commit_n)
+                                          : -1;
+                 impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+                 if (from_suffix) {
+-                    impl_->suffix.note_suffix_outcome(accepted);
+-                    if (accepted >= 1) suffix_miss_streak = 0;
++                    impl_->suffix.note_suffix_outcome(accepted, /*with_dflash=*/true);
++                    if (accepted >= 4) suffix_miss_streak = 0;
+                     else ++suffix_miss_streak;
+                 } else {
+                     impl_->suffix.tick_dflash_round();
+@@ -9804,9 +9842,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
+             }
+             int W = 0;
+-            if (sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
++            const bool allow_wide_standalone = impl_->suffix.wide_promoted() && sp.from_cursor;
++            if (allow_wide_standalone && sp.can_wide64() && rem_gen >= 24 && pos + 64 <= impl_->max_ctx && max_allowed_width >= 64) {
+                 W = 64;
+-            } else if (sp.can_wide32() && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
++            } else if (allow_wide_standalone && sp.can_wide32() && rem_gen >= 12 && pos + 32 <= impl_->max_ctx && max_allowed_width >= 32) {
+                 W = 32;
+             } else if (sp.has_draft()) {
+                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
+@@ -9851,7 +9890,6 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                 }
+             }
+ 
+-            stats.suffix_accepted += accepted;
+             const int commit_n = accepted + 1;
+             pos += commit_n;
+ 
+@@ -9874,12 +9912,14 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+             }
+             stats.drafts_offered += offer_cap;
+             stats.drafts_accepted += retained_accepted;
+-            const int next_cur = (accepted >= 1 && sp.tentative_cursor >= 0)
++            stats.suffix_offered += offer_cap;
++            stats.suffix_accepted += retained_accepted;
++            const int next_cur = (accepted >= 2 && sp.tentative_cursor >= 0)
+                                      ? (sp.tentative_cursor + commit_n)
+                                      : -1;
+             if (!step_tokens.empty()) {
+                 impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+-                impl_->suffix.note_suffix_outcome(accepted);
++                impl_->suffix.note_suffix_outcome(accepted, /*with_dflash=*/false);
+             }
+             ++stats.rounds;
+             if (on_delta && !step_tokens.empty() && !on_delta(step_tokens)) break;
+@@ -9937,9 +9977,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         std::fprintf(stderr, "[PROFILE] rounds=%d avg_draft=%.2fms avg_target=%.2fms avg_taps=%.2fms\n",
+                      r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
+         if (suffix_active) {
+-            std::fprintf(stderr, "[PROFILE] suffix_rounds=%d/%d suffix_accepted=%d avg_suffix_acc=%.2f\n",
+-                         stats.suffix_rounds, r, stats.suffix_accepted,
+-                         stats.suffix_rounds > 0 ? static_cast<double>(stats.suffix_accepted) / stats.suffix_rounds : 0.0);
++            const int df_off = std::max(0, stats.drafts_offered - stats.suffix_offered);
++            const int df_acc = std::max(0, stats.drafts_accepted - stats.suffix_accepted);
++            std::fprintf(stderr,
++                         "[PROFILE] suffix_rounds=%d/%d suffix=%d/%d (%.1f%%) dflash=%d/%d (%.1f%%)\n",
++                         stats.suffix_rounds, r,
++                         stats.suffix_accepted, stats.suffix_offered,
++                         stats.suffix_offered > 0 ? (100.0 * stats.suffix_accepted / stats.suffix_offered) : 0.0,
++                         df_acc, df_off,
++                         df_off > 0 ? (100.0 * df_acc / df_off) : 0.0);
+         }
+     }
+ 
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index abf2f2431..6ffcc3cf7 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -34,6 +34,7 @@ struct RunStats {
+     int drafts_accepted = 0;
+     int drafts_offered = 0;
+     int suffix_rounds = 0;
++    int suffix_offered = 0;
+     int suffix_accepted = 0;
+     double setup_s = 0.0;
+     double pp_s = 0.0;
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index dde8f42ff..f1162a3de 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1449,6 +1449,9 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
+            << ",\"rounds\":" << stats.rounds
+            << ",\"drafts_accepted\":" << stats.drafts_accepted
+            << ",\"drafts_offered\":" << stats.drafts_offered
++           << ",\"suffix_rounds\":" << stats.suffix_rounds
++           << ",\"suffix_accepted\":" << stats.suffix_accepted
++           << ",\"suffix_offered\":" << stats.suffix_offered
+            << "}\n";
+ 
+         const auto gen_path = std::filesystem::path(out_dir) / (id + ".gen.json");
+diff --git a/engine/src/glimmer/glimmer_suffix.hpp b/engine/src/glimmer/glimmer_suffix.hpp
+index ae53839c7..745eb75da 100644
+--- a/engine/src/glimmer/glimmer_suffix.hpp
++++ b/engine/src/glimmer/glimmer_suffix.hpp
+@@ -947,7 +947,8 @@ public:
+     static constexpr int kMaxOcc = 16;
+     static constexpr int kMaxWidth = 64;
+     static constexpr int kMaxDraft = kMaxWidth - 1; // 63 continuation tokens (Wide-64)
+-    static constexpr size_t kDefaultMaxTokens = 135168;
++    static constexpr size_t kGenReserve = 16384;    // Always reserve generation headroom beyond prompt tail
++    static constexpr size_t kDefaultMaxTokens = 131072 + kGenReserve; // Full 128K prompt + 16K generation headroom
+     static constexpr size_t kShadowMaxPromptTokens = 32768;
+     static constexpr int32_t kShadowSentinel = std::numeric_limits<int32_t>::max();
+ 
+@@ -982,21 +983,45 @@ public:
+         cursor_locked_ = false;
+     }
+ 
+-    // Feedback hooks for adaptive miss-cooldown hysteresis (prevents noisy 3-gram false positives on prose).
+-    void note_suffix_outcome(int accepted) noexcept {
+-        if (accepted >= 1) {
+-            miss_cooldown_ = 0;
++    // Feedback hooks for adaptive miss-cooldown & Wide-32/64 promotion hysteresis.
++    // With DFlash-2 active, require sustained copy proof (accepted >= 8) before promoting
++    // to non-graph Wide-32/64, and apply strict cooldown on weak matches (< 4) so random
++    // n-gram collisions in 128K-1M prompts never thrash DFlash-2.
++    void note_suffix_outcome(int accepted, bool with_dflash = false) noexcept {
++        if (with_dflash) {
++            if (accepted >= 8) {
++                miss_cooldown_ = 0;
++                if (wide_streak_ < 8) ++wide_streak_;
++            } else if (accepted >= 4) {
++                miss_cooldown_ = 0;
++                wide_streak_ = 0;
++            } else {
++                wide_streak_ = 0;
++                miss_cooldown_ = (accepted <= 0) ? 8 : 4;
++            }
+         } else {
+-            miss_cooldown_ = 2;
++            if (accepted >= 6) {
++                miss_cooldown_ = 0;
++                if (wide_streak_ < 8) ++wide_streak_;
++            } else if (accepted >= 2) {
++                miss_cooldown_ = 0;
++                wide_streak_ = 0;
++            } else {
++                wide_streak_ = 0;
++                miss_cooldown_ = 2;
++            }
+         }
+     }
+     void tick_dflash_round() noexcept {
+         if (miss_cooldown_ > 0) --miss_cooldown_;
++        wide_streak_ = 0;
+     }
+ 
+     size_t history_size() const noexcept { return hist_.size(); }
+     int cursor_pos() const noexcept { return cursor_pos_; }
+     bool cursor_locked() const noexcept { return cursor_locked_; }
++    bool wide_promoted() const noexcept { return wide_streak_ >= 1; }
++    int wide_streak() const noexcept { return wide_streak_; }
+     int miss_cooldown() const noexcept { return miss_cooldown_; }
+     int last_match() const noexcept { return last_match_; }
+     int last_source() const noexcept { return last_source_; }
+@@ -1277,15 +1302,19 @@ private:
+         cursor_pos_ = -1;
+         cursor_src_ = kSourceNone;
+         cursor_locked_ = false;
++        wide_streak_ = 0;
+         miss_cooldown_ = 0;
+         last_match_ = 0;
+         last_source_ = kSourceNone;
+ 
+-        // Keep the most recent max_tokens_ tokens if prompt exceeds cap.
++        // Keep the most recent prompt tokens while always reserving headroom for generated output
++        // so 128K-1M prompts never start at max_tokens_ and silently freeze Suffix history.
+         const size_t extra = has_first ? 1u : 0u;
+-        const size_t total = prompt.size() + extra;
+-        const size_t keep_prompt = (total > max_tokens_) ? (max_tokens_ - extra) : prompt.size();
++        const size_t reserve = (max_tokens_ > kGenReserve + 16u) ? kGenReserve : (max_tokens_ / 4u);
++        const size_t max_prompt = (max_tokens_ > reserve + extra) ? (max_tokens_ - reserve - extra) : 0u;
++        const size_t keep_prompt = std::min(prompt.size(), max_prompt);
+         const size_t skip = prompt.size() - keep_prompt;
++        const size_t total = keep_prompt + extra;
+         hist_.reserve(std::min(total + 2048, max_tokens_));
+         hist_.insert(hist_.end(), prompt.begin() + static_cast<std::ptrdiff_t>(skip), prompt.end());
+         prompt_len_ = keep_prompt;
+@@ -1295,7 +1324,51 @@ private:
+         cue_scanned_ = prompt_len_;
+     }
+ 
++    void compact_window_for_append(size_t incoming) {
++        if (max_tokens_ <= 16u) {
++            hist_.clear();
++            raw_sam_.reset();
++            gen_index3_.clear();
++            prompt_len_ = 0;
++            gen_start_ = 0;
++            cue_scanned_ = 0;
++            reset_cursor();
++            return;
++        }
++        const size_t min_free = std::min(max_tokens_ / 2u, std::max(kGenReserve / 2u, incoming));
++        const size_t keep = (max_tokens_ > min_free) ? (max_tokens_ - min_free) : 0u;
++        if (hist_.size() <= keep) return;
++        const size_t drop = hist_.size() - keep;
++        hist_.erase(hist_.begin(), hist_.begin() + static_cast<std::ptrdiff_t>(drop));
++        prompt_len_ = (prompt_len_ > drop) ? (prompt_len_ - drop) : 0u;
++        gen_start_ = (gen_start_ > static_cast<int>(drop)) ? (gen_start_ - static_cast<int>(drop)) : 0;
++        cue_scanned_ = (cue_scanned_ > drop) ? (cue_scanned_ - drop) : 0u;
++        reset_cursor();
++        raw_sam_.reset();
++        if (!hist_.empty()) {
++            raw_sam_.append_batch(hist_.data(), hist_.size(), max_tokens_);
++        }
++        gen_index3_.clear();
++        const int rebuild_from = std::max(2, gen_start_ + 2);
++        for (int pos = rebuild_from; pos < static_cast<int>(hist_.size()); ++pos) {
++            const uint64_t key3 = gram3_key(hist_[static_cast<size_t>(pos - 2)],
++                                            hist_[static_cast<size_t>(pos - 1)],
++                                            hist_[static_cast<size_t>(pos)]);
++            auto& v3 = gen_index3_[key3];
++            if (static_cast<int>(v3.size()) >= 12) v3.erase(v3.begin());
++            v3.push_back(pos);
++        }
++    }
++
+     void append_raw_and_gen3(const int32_t* toks, size_t n) {
++        if (n == 0 || !toks) return;
++        if (n > max_tokens_) {
++            toks += (n - max_tokens_);
++            n = max_tokens_;
++        }
++        if (hist_.size() + n > max_tokens_) {
++            compact_window_for_append(n);
++        }
+         const size_t avail = (hist_.size() < max_tokens_) ? (max_tokens_ - hist_.size()) : 0;
+         const size_t take = std::min(n, avail);
+         if (take == 0) return;
+@@ -1606,6 +1679,7 @@ private:
+     int cursor_pos_ = -1;
+     int cursor_src_ = kSourceNone;
+     bool cursor_locked_ = false;
++    int wide_streak_ = 0;
+     int miss_cooldown_ = 0;
+     int last_match_ = 0;
+     int last_source_ = kSourceNone;
