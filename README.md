@@ -68,6 +68,14 @@ cd muse-strata-vram16gb-blackwell
 
 ### Recommended 1M Context Launch (`strata-glimmer`)
 
+Download the companion official Meta DFlash-2 drafter from [`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (Apache-2.0):
+
+```powershell
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir .
+```
+
+Then launch `strata-glimmer.exe` with `muse-glimmer-1.5-pyrin-custom-v5.gguf` + bundled `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf`:
+
 ```powershell
 .\build\strata\Release\strata-glimmer.exe --serve `
   --model muse-glimmer-1.5-pyrin-custom-v5.gguf `
