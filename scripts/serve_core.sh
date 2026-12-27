@@ -34,7 +34,8 @@ DRAFT_PATH=""
 HOST_ADDR="127.0.0.1"
 PORT="8080"
 CTX="0"
-PREFILL_CHUNK="1024"
+KV_GLOBAL="auto"
+PREFILL_CHUNK="0"
 PARALLEL="1"
 REASONING_EFFORT="xhigh"
 DISK_CACHE_DIR=""
@@ -70,7 +71,8 @@ Options:
   --host ADDR                  Bind address (default: 127.0.0.1)
   --port PORT                  HTTP port (default: 8080)
   --ctx N                      Context length (default: 1048576 strata / 262144 llama)
-  --prefill-chunk N            Strata prefill chunk size (default: 1024)
+  --kv FMT                     Global KV format (default: auto -> nvfp4_v2 for >512K, nvfp4 for <=512K)
+  --prefill-chunk N            Strata prefill chunk size (default: auto -> 512 for >512K, 1024 for <=512K)
   --parallel N                 Concurrent slots (default: 1)
   --effort low|medium|high|xhigh  Default reasoning effort (default: xhigh)
   --disk-cache-dir DIR         SSD persistent KV cache dir (default: ./kv_cache, ON by default)
@@ -103,6 +105,7 @@ while [[ $# -gt 0 ]]; do
     --host)                  HOST_ADDR="$2"; shift 2 ;;
     --port)                  PORT="$2"; shift 2 ;;
     --ctx)                   CTX="$2"; shift 2 ;;
+    --kv)                    KV_GLOBAL="$2"; shift 2 ;;
     --prefill-chunk)         PREFILL_CHUNK="$2"; shift 2 ;;
     --parallel)              PARALLEL="$2"; shift 2 ;;
     --effort)                REASONING_EFFORT="$2"; shift 2 ;;
@@ -132,6 +135,12 @@ fi
 
 if [[ "${CTX}" -le 0 ]]; then
   CTX="$([[ "${ENGINE}" == "strata" ]] && echo 1048576 || echo 262144)"
+fi
+if [[ "${KV_GLOBAL}" == "auto" ]]; then
+  KV_GLOBAL="$([[ "${CTX}" -gt 524288 ]] && echo nvfp4_v2 || echo nvfp4)"
+fi
+if [[ "${PREFILL_CHUNK}" -le 0 ]]; then
+  PREFILL_CHUNK="$([[ "${CTX}" -gt 524288 ]] && echo 512 || echo 1024)"
 fi
 if [[ -z "${CUDA_ARCHS}" ]]; then
   CUDA_ARCHS="$([[ "${ENGINE}" == "strata" ]] && echo 120a || echo 120)"
@@ -385,7 +394,7 @@ if [[ "${ENGINE}" == "strata" ]]; then
   ENGINE_ARGS=(
     --model "${RESOLVED_MODEL}"
     --ctx "${CTX}"
-    --kv nvfp4
+    --kv "${KV_GLOBAL}"
     --kv-swa q8_0
     --elastic "$([[ "${NO_ELASTIC}" -eq 1 ]] && echo 0 || echo 1)"
     --prefill-chunk "${PREFILL_CHUNK}"
@@ -425,7 +434,7 @@ if [[ "${ENGINE}" == "strata" ]]; then
   echo "========================================================================"
   echo " muse-strata-vram16gb-blackwell :: Strata ${CTX_LABEL} Full-Kit Server (Linux)"
   echo "  Endpoint : http://${HOST_ADDR}:${PORT}/v1  (Web Chat: http://${HOST_ADDR}:${PORT}/)"
-  echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, chunk=${PREFILL_CHUNK}, effort=${REASONING_EFFORT})"
+  echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, kv=${KV_GLOBAL}, chunk=${PREFILL_CHUNK}, effort=${REASONING_EFFORT})"
   echo "  DFlash-2 : $([[ "${HAS_DRAFT}" -eq 1 ]] && basename "${RESOLVED_DRAFT}" || echo OFF)"
   echo "  Vision   : $([[ "${HAS_VISION}" -eq 1 ]] && echo "$(basename "${RESOLVED_MMPROJ}") (CPU, 0 VRAM)" || echo OFF)"
   if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then

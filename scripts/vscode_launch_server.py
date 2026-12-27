@@ -140,7 +140,7 @@ def main() -> int:
         args.effort,
     ]
     if args.preset == "1m-nodraft":
-        cmd.append("-NoDraft")
+        cmd += ["-NoDraft", "-Kv", "nvfp4", "-PrefillChunk", "1024"]
     elif args.preset == "llama-256k":
         cmd += ["-Engine", "llama", "-Ctx", "262144"]
     if args.no_disk_cache:

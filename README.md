@@ -14,9 +14,9 @@
 
 ルート直下に **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)・推奨）** と **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
 
-- **`serve_512k`** (`524,288`・**推奨**): DFlash-2 併用でも 512K 満杯時 `12.98 GiB`（Windows デスクトップ込みで空き `~1.3 GiB`）に収まり、0〜512K 全域で安定高速稼働（128K `213.5 t/s` / 256K `145.0 t/s` / 512K `102.0 t/s`）
-- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（Windows デスクトップ上で 512K 超〜1M を実入力する場合は `-NoDraft` / `--no-draft` 推奨。1M + DFlash-2 全乗せ時のさらなる省メモリ最適化は今後のアップデートで検証予定）
-- **共通デフォルト設定**: **SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・`prefill-chunk = 1024`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
+- **`serve_512k`** (`524,288`・**推奨**): `--kv nvfp4 --prefill-chunk 1024`（従来そのまま無影響）。DFlash-2 併用でも 512K 満杯時 `12.98 GiB`（Windows デスクトップ込みで空き `~1.3 GiB`）に収まり、0〜512K 全域で安定高速稼働（128K `213.5 t/s` / 256K `145.0 t/s` / 512K `102.0 t/s`）
+- **`serve_1m`** (`1,048,576`): パッチ `0007` の非対称 KV（**`--kv nvfp4_v2`**、`K=NVFP4` / `V=2-bit block-128`）＋`> 512K` 専用省メモリ設定を自動適用し、**16 GB VRAM 単体でフル 1M＋Meta DFlash-2＋50 層 CPU Vision の全乗せ常駐（`13/13` GPU・スピル `0.0 MiB`）** に対応（Prefill 最速重視の場合は `-NoDraft -Kv nvfp4 -PrefillChunk 1024` も選択可能）
+- **共通デフォルト設定**: **SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
 - **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
@@ -27,15 +27,15 @@ git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.
 cd muse-strata-vram16gb-blackwell
 
 # 2. パッチ適用 → ビルド → モデル自動取得 → OpenAI 互換サーバー起動 (http://127.0.0.1:8080)
-.\serve_512k.ps1 -Build -Download            # 512K コンテキストで起動（推奨・DFlash-2 全乗せ安定）
-# .\serve_1m.ps1 -Build -Download -NoDraft   # 1M コンテキストで起動（Windows 実 1M 入力時）
+.\serve_512k.ps1 -Build -Download            # 512K コンテキストで起動（推奨・NVFP4 + DFlash-2）
+# .\serve_1m.ps1 -Build -Download            # 1M コンテキストで起動（nvfp4_v2 + DFlash-2 全乗せ）
 ```
 
 2 回目以降の起動（ビルド・ダウンロード済みの場合）と停止：
 
 ```powershell
 .\serve_512k.ps1                     # 512K 推奨起動（SSD 永続キャッシュ・xhigh・DFlash-2 すべて既定 ON）
-.\serve_1m.ps1 -NoDraft              # フル 1M 起動（512K 超実入力向け）
+.\serve_1m.ps1                       # フル 1M 起動（nvfp4_v2 + DFlash-2 全乗せ自動適用）
 .\stop_server.ps1                    # 当リポジトリのサーバーのみ安全停止＆VRAM 解放
 
 # オプション例: SSD キャッシュ無効化 / 推論エフォート変更 / 256K llama.cpp モード
@@ -61,16 +61,17 @@ chmod +x ./serve_512k.sh ./serve_1m.sh ./stop_server.sh
 
 測定環境: Windows 11 x64 / RTX 5080 16 GB / Meta DFlash-2 (`Q4_K`, `--host-selector 1`) / 50 層 CPU Vision (`Q8_0`) / `--kv nvfp4 --kv-swa q8_0 --elastic 1 --kv-init 65536 --prefill-chunk 1024 --suffix 1`
 
-| ワークロード | 上流 Stock Strata v0.2.44 (`--suffix 1`) | **本リポジトリ適用版 (`0001–0006`, `--suffix 1`)** | 改善点・詳細 |
+| ワークロード | 上流 Stock Strata v0.2.44 (`--suffix 1`) | **本リポジトリ適用版 (`0001–0007`, `--suffix 1`)** | 改善点・詳細 |
 |---|---:|---:|---|
-| **128K 5 タスク正解率 / Prefill / Decode** | `107.2 t/s` (`niah 2/3`) / `3,297 pp/s` | **`100% (5/5)` / `3,412 pp/s` / `213.5 t/s`（最高 `299.5`）** | Prefix Cache `0.029s` (`1,289x`), Peak `14.2 GiB` |
-| **256K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s`（最高 `192.9`）** | Prefix Cache `0.036s` (`2,955x`), Peak `15.1 GiB` |
-| **512K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`80% (4/5)` `*1` / `1,604 pp/s` / `102.0 t/s`（最高 `138.4`）** | Prefix Cache `0.048s` (`6,771x`), Peak `14.7 GiB` |
-| **1M (`1,046K` 実入力, `-NoDraft`)** | *(未計測)* | **NIAH `2/3` `*1` / `929.5 pp/s` / `32.5 t/s`（`33.9`）** | Prefix Cache `1.004s` (`1,121x`), Peak `14.7 GiB` (`13/13` GPU) |
+| **128K 5 タスク正解率 / Prefill / Decode** | `107.2 t/s` (`niah 2/3`) / `3,297 pp/s` | **`100% (5/5)` / `3,412 pp/s` / `213.5 t/s`（最高 `299.5`）** | `nvfp4`, Prefix Cache `0.029s` (`1,289x`), Peak `14.2 GiB` |
+| **256K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`100% (5/5)` / `2,463 pp/s` / `145.0 t/s`（最高 `192.9`）** | `nvfp4`, Prefix Cache `0.036s` (`2,955x`), Peak `15.1 GiB` |
+| **512K 5 タスク正解率 / Prefill / Decode** | *(未計測)* | **`80% (4/5)` `*1` / `1,604 pp/s` / `102.0 t/s`（最高 `138.4`）** | `nvfp4`, Prefix Cache `0.048s` (`6,771x`), Peak `14.7 GiB` |
+| **1M (`1,046K` 実入力・DFlash-2 併用, `nvfp4_v2`)** | *(WDDM 破綻)* | **NIAH `100% (3/3)` / `520.0 pp/s` / `46.3 t/s`（Turn 2: `62.7`）** | `nvfp4_v2`, Prefix Cache `1.020s` (`1,972x`), `13/13` GPU (`13.54 GiB`) |
+| **1M (`1,046K` 実入力・`-NoDraft`, `nvfp4`)** | *(未計測)* | **NIAH `2/3` `*1` / `929.5 pp/s` / `32.5 t/s`（Turn 2: `33.9`）** | `nvfp4`, Prefix Cache `1.004s` (`1,121x`), `13/13` GPU (`13.09 GiB`) |
 | **コード編集コピー負荷 (`1,092 tok`)** | *(未計測)* | **`594.5 t/s`**（`--suffix 0`: `527.6 t/s`） | Wide-32/64 昇格で **`+12.7%`** |
-| **1M (`1,048,576`) 起動時 VRAM** | `11.60 GiB` | **`11.28 GiB`（`13/13` GPU・スピル `0.0 MiB`・空き `1,813 MiB`）** | Zero-VRAM IQ 融合による省メモリ（`--elastic 0` フル確保時は `-NoDraft` `13.09 GiB` / DFlash 付 `14.68 GiB`） |
+| **1M (`1,048,576`) Elastic-64K 起動時 VRAM** | `11.60 GiB` | **`11.00 GiB`（`nvfp4_v2`, `13/13` GPU・スピル `0.0 MiB`）** | `--elastic 0` フル事前確保時: `13.54 GiB`（DFlash-2 併用、`nvfp4` 比 `-1.15 GiB`） |
 
-*(※ `*1` 512K は `NoLiMa`/`RULER-VT`/`RULER-AGG`/`MRCR` の 4 タスク全問正解。512K・1M の `NIAH` は `glimmer-bench` 共通の `max_tokens=256` 上限に思考＋回答が到達して途中切れのため `2/3`。Windows デスクトップ上で 512K 超〜1M を実入力する場合は WDDM ページング回避のため `-NoDraft` を推奨します)*
+*(※ `*1` 512K は `NoLiMa`/`RULER-VT`/`RULER-AGG`/`MRCR` の 4 タスク全問正解。512K および 1M `-NoDraft` の `NIAH` は `max_tokens=256` 上限による途中切れのため `2/3`。1M `nvfp4_v2` + DFlash-2 は `max_tokens=384` で `3/3 (100%)` 完走。`nvfp4_v2` 実カーネル単体の 128K 5 タスクも `5/5 (100%)` / 最高 `302.4 t/s` を確認済み)*
 
 ---
 
@@ -88,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0006)
+│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0007)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Windows 共通起動本体
@@ -110,6 +111,7 @@ muse-strata-vram16gb-blackwell/
 4. **`0004-ssd-persistent-disk-cache.patch`** — C1 ソロ向け `.glmkv` 自動＆明示 SSD 永続 KV プロンプトキャッシュ（`glimmer_disk_cache.hpp`, `--disk-cache-dir`, `--disk-cache-max-mib`, `--disk-cache-min-tokens`）。
 5. **`0005-muse-tool-markup-retry.patch`** — `terminal/serve` の `MuseOutputParser` 向けインラインツールコールマークアップ自動リトライ対応（単体テスト 25/25 PASS）。
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — 135K 超過時の Suffix 履歴サイレント凍結修正（`kGenReserve = 16384` ＋安全スライディング圧縮）、GPU Prefill と並列化した非同期 CPU SAM 構築、DFlash-2 協調 Wide-32/64 昇格ゲーティング＆ミスクールダウン、および `suffix_offered`/`suffix_accepted` 統計分離。
+7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Global KV 向け非対称量子化形式 `--kv nvfp4_v2`（Key `NVFP4` `144 B/tok` ＋ Value 非対称 2-bit block-128 `72 B/tok` ＝ `216 B/層/tok`、1M で `-0.914 GiB`・全 FlashAttention/Split-K/Paged/`.glmkv` ディスクキャッシュ完全対応）および `> 512K` 限定ワークスペース節約（自動 `chunk=512`・`solo_logit_cap=32`・`tile_deq_pool=32 MiB`、合計 `-1.15 GiB`、`<= 512K` 完全無影響）。
 
 ### `patches/llama.cpp/`
 1. **`0001-swa-kv-cache-type.patch`** — `--cache-type-k-swa` / `--cache-type-v-swa` を追加し、Local SWA 層（例: `q8_0`）と Global Attention 層（例: `q4_0`）の KV 量子化型を独立設定可能にします。

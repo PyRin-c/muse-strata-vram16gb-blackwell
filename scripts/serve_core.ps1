@@ -28,7 +28,9 @@ param(
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8080,
     [int]$Ctx = 0,
-    [int]$PrefillChunk = 1024,
+    [ValidateSet("auto", "nvfp4", "nvfp4_v2", "q4_1", "q4_0", "q5_0", "q8_0", "fp16")]
+    [string]$Kv = "auto",
+    [int]$PrefillChunk = 0,
     [int]$Parallel = 1,
 
     [ValidateSet("low", "medium", "high", "xhigh")]
@@ -70,6 +72,16 @@ $DefaultDraftFile  = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 
 if ($Ctx -le 0) {
     $Ctx = if ($Engine -eq "strata") { 1048576 } else { 262144 }
+}
+$ResolvedKv = if ($Kv -ne "auto") {
+    $Kv
+} elseif ($Ctx -gt 524288) {
+    "nvfp4_v2"
+} else {
+    "nvfp4"
+}
+if ($PrefillChunk -le 0) {
+    $PrefillChunk = if ($Ctx -gt 524288) { 512 } else { 1024 }
 }
 if (-not $CudaArchs) {
     $CudaArchs = if ($Engine -eq "strata") { "120a" } else { "120" }
@@ -269,7 +281,7 @@ if ($Engine -eq "strata") {
     $EngineArgs = @(
         "--model", $ResolvedModel,
         "--ctx", "$Ctx",
-        "--kv", "nvfp4",
+        "--kv", $ResolvedKv,
         "--kv-swa", "q8_0",
         "--elastic", $(if ($NoElastic) { "0" } else { "1" }),
         "--prefill-chunk", "$PrefillChunk",
@@ -354,7 +366,7 @@ if ($Engine -eq "strata") {
     Write-Host "========================================================================" -ForegroundColor DarkCyan
     Write-Host " muse-strata-vram16gb-blackwell :: Strata $CtxLabel Full-Kit Server (Windows)" -ForegroundColor Cyan
     Write-Host "  Endpoint : http://${HostAddr}:${Port}/v1  (Web Chat: http://${HostAddr}:${Port}/)" -ForegroundColor White
-    Write-Host "  Model    : $(Split-Path -Leaf $ResolvedModel) (ctx=$Ctx, chunk=$PrefillChunk, suffix=$(if ($NoSuffix) {'0'} else {'1'}), effort=$ReasoningEffort)" -ForegroundColor White
+    Write-Host "  Model    : $(Split-Path -Leaf $ResolvedModel) (ctx=$Ctx, kv=$ResolvedKv, chunk=$PrefillChunk, suffix=$(if ($NoSuffix) {'0'} else {'1'}), effort=$ReasoningEffort)" -ForegroundColor White
     Write-Host "  DFlash-2 : $draftLabel" -ForegroundColor White
     Write-Host "  Vision   : $visionLabel" -ForegroundColor White
     Write-Host "  SSD Cache: $cacheLabel" -ForegroundColor White

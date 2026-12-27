@@ -5,3 +5,4 @@
 0004-ssd-persistent-disk-cache.patch
 0005-muse-tool-markup-retry.patch
 0006-suffix-1m-dflash-cooperative.patch
+0007-nvfp4-v2-asym-kv-and-1m-workspace.patch

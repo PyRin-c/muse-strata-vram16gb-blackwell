@@ -1,0 +1,1300 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index f47973ac4..53736bb6e 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -406,8 +406,9 @@ inline GlimmerKvFormat kv_mode_to_planner_fmt(KvMode m) noexcept {
+         case KvMode::Q5_0:  return GlimmerKvFormat::Q5_0;
+         case KvMode::Q4_0:  return GlimmerKvFormat::Q4_0;
+         case KvMode::Q4_1:  return GlimmerKvFormat::Q4_1;
+-        case KvMode::NvFp4: return GlimmerKvFormat::Nvfp4;
+-        default:            return GlimmerKvFormat::Auto;
++        case KvMode::NvFp4:   return GlimmerKvFormat::Nvfp4;
++        case KvMode::NvFp4V2: return GlimmerKvFormat::Nvfp4V2;
++        default:              return GlimmerKvFormat::Auto;
+     }
+ }
+ 
+@@ -418,8 +419,9 @@ inline KvMode planner_fmt_to_kv_mode(GlimmerKvFormat f) noexcept {
+         case GlimmerKvFormat::Q5_0:  return KvMode::Q5_0;
+         case GlimmerKvFormat::Q4_0:  return KvMode::Q4_0;
+         case GlimmerKvFormat::Q4_1:  return KvMode::Q4_1;
+-        case GlimmerKvFormat::Nvfp4: return KvMode::NvFp4;
+-        default:                     return KvMode::Fp16;
++        case GlimmerKvFormat::Nvfp4:   return KvMode::NvFp4;
++        case GlimmerKvFormat::Nvfp4V2: return KvMode::NvFp4V2;
++        default:                       return KvMode::Fp16;
+     }
+ }
+ 
+@@ -430,8 +432,9 @@ inline kernels::KvCacheFmt kv_mode_to_kernel_fmt(KvMode m) noexcept {
+         case KvMode::Q5_0:  return kernels::KvCacheFmt::Q5_0;
+         case KvMode::Q4_0:  return kernels::KvCacheFmt::Q4_0;
+         case KvMode::Q4_1:  return kernels::KvCacheFmt::Q4_1;
+-        case KvMode::NvFp4: return kernels::KvCacheFmt::NvFp4;
+-        default:            return kernels::KvCacheFmt::Fp16;
++        case KvMode::NvFp4:   return kernels::KvCacheFmt::NvFp4;
++        case KvMode::NvFp4V2: return kernels::KvCacheFmt::NvFp4V2;
++        default:              return kernels::KvCacheFmt::Fp16;
+     }
+ }
+ 
+@@ -442,23 +445,36 @@ inline const char* kv_mode_name(KvMode m) noexcept {
+         case KvMode::Q5_0:  return "q5_0";
+         case KvMode::Q4_0:  return "q4_0";
+         case KvMode::Q4_1:  return "q4_1";
+-        case KvMode::NvFp4: return "nvfp4";
+-        default:            return "auto";
++        case KvMode::NvFp4:   return "nvfp4";
++        case KvMode::NvFp4V2: return "nvfp4_v2";
++        default:              return "auto";
+     }
+ }
+ 
+-inline size_t kv_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
++inline size_t kv_k_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
+     switch (m) {
+-        case KvMode::Q8_0:  return static_cast<size_t>(kernels::kv8_stride(n_kv, head_dim));
+-        case KvMode::Q5_0:  return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, true));
+-        case KvMode::Q4_0:  return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, false));
+-        case KvMode::Q4_1:  return static_cast<size_t>(kernels::kv_q4_1_stride(n_kv, head_dim));
+-        case KvMode::NvFp4: return static_cast<size_t>(kernels::kv_nvfp4_stride(n_kv, head_dim));
++        case KvMode::Q8_0:    return static_cast<size_t>(kernels::kv8_stride(n_kv, head_dim));
++        case KvMode::Q5_0:    return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, true));
++        case KvMode::Q4_0:    return static_cast<size_t>(kernels::kvq_stride(n_kv, head_dim, false));
++        case KvMode::Q4_1:    return static_cast<size_t>(kernels::kv_q4_1_stride(n_kv, head_dim));
++        case KvMode::NvFp4:
++        case KvMode::NvFp4V2: return static_cast<size_t>(kernels::kv_nvfp4_stride(n_kv, head_dim));
+         case KvMode::Fp16:
+-        default:            return static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim) * sizeof(__half);
++        default:              return static_cast<size_t>(n_kv) * static_cast<size_t>(head_dim) * sizeof(__half);
+     }
+ }
+ 
++inline size_t kv_v_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
++    if (m == KvMode::NvFp4V2) {
++        return static_cast<size_t>(kernels::kv_v2_stride(n_kv, head_dim));
++    }
++    return kv_k_row_bytes_for_mode(m, n_kv, head_dim);
++}
++
++inline size_t kv_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
++    return (kv_k_row_bytes_for_mode(m, n_kv, head_dim) + kv_v_row_bytes_for_mode(m, n_kv, head_dim)) / 2u;
++}
++
+ inline int width_to_graph_idx(int W) noexcept {
+     switch (W) {
+         case 1:  return 0;
+@@ -1832,10 +1848,13 @@ struct GlimmerEngine::Impl {
+                                                        : static_cast<const void*>(w.cache_k8[l]);
+                 const void* pv = (lkv == KvMode::Fp16) ? static_cast<const void*>(w.cache_v[l])
+                                                        : static_cast<const void*>(w.cache_v8[l]);
+-                const size_t bytes_1 = is_full
+-                                           ? (static_cast<size_t>(hdr.n_tokens) * static_cast<size_t>(hdr.global_row_bytes))
++                const size_t bytes_k = is_full
++                                           ? (static_cast<size_t>(hdr.n_tokens) * kv_k_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim))
++                                           : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
++                const size_t bytes_v = is_full
++                                           ? (static_cast<size_t>(hdr.n_tokens) * kv_v_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim))
+                                            : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
+-                if (!dump_buf(d, pk, bytes_1) || !dump_buf(d, pv, bytes_1)) {
++                if (!dump_buf(d, pk, bytes_k) || !dump_buf(d, pv, bytes_v)) {
+                     return fail_cleanup(dump_kind, "layer " + std::to_string(l) + ": " + dump_err);
+                 }
+             }
+@@ -2018,10 +2037,13 @@ struct GlimmerEngine::Impl {
+                                              : static_cast<void*>(w.cache_k8[l]);
+             void* pv = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l])
+                                              : static_cast<void*>(w.cache_v8[l]);
+-            const size_t bytes_1 = is_full
+-                                       ? (static_cast<size_t>(hdr.n_tokens) * static_cast<size_t>(hdr.global_row_bytes))
++            const size_t bytes_k = is_full
++                                       ? (static_cast<size_t>(hdr.n_tokens) * kv_k_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim))
+                                        : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
+-            if (!load_buf(d, pk, bytes_1) || !load_buf(d, pv, bytes_1)) {
++            const size_t bytes_v = is_full
++                                       ? (static_cast<size_t>(hdr.n_tokens) * kv_v_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim))
++                                       : (static_cast<size_t>(hdr.swa_saved_rows) * static_cast<size_t>(hdr.swa_row_bytes));
++            if (!load_buf(d, pk, bytes_k) || !load_buf(d, pv, bytes_v)) {
+                 invalidate_cache();
+                 out_kind = "io";
+                 out_err = "failed restoring KV payload for layer " + std::to_string(l);
+@@ -2459,6 +2481,11 @@ struct GlimmerEngine::Impl {
+                 kMaxChunk = 128; // Saves ~180 MiB activation scratch on 12 GB spilled cards
+             }
+         }
++        // Plan 1A (> 512K only): keep <= 512K completely untouched; for > 512K on <= 16 GB VRAM, cap auto chunk to 512 (-213 MiB)
++        if (opts.prefill_chunk <= 0 && max_ctx > 524288 && !preq.is_uma &&
++            (plan.usable_vram_bytes[0] + plan.usable_vram_bytes[1]) <= 16ull * kGiB && kMaxChunk > 512) {
++            kMaxChunk = 512;
++        }
+         kMaxChunk = std::min(kMaxChunk, std::max(64, max_ctx));
+         if (kMaxChunk < parallel_slots) kMaxChunk = std::max(64, batch_bucket(parallel_slots));
+ 
+@@ -2787,7 +2814,9 @@ struct GlimmerEngine::Impl {
+             }
+         } volta_table_guard{ws, model.num_gpus, true};
+         const int tail_dev = model.num_gpus - 1;
+-        const int solo_logit_cap = (plan.usable_vram_bytes[tail_dev] >= 10ull * kGiB) ? kMaxSoloVerify : kMaxDraft;
++        const int solo_logit_cap = (plan.usable_vram_bytes[tail_dev] >= 10ull * kGiB)
++                                       ? ((max_ctx > 524288) ? 32 : kMaxSoloVerify)
++                                       : kMaxDraft;
+         max_logit_rows = std::max(solo_logit_cap, paged_batch_active ? batch_bucket(parallel_slots) : 0);
+         for (int d = 0; d < model.num_gpus; ++d) {
+             auto& w = ws[d];
+@@ -3056,8 +3085,9 @@ struct GlimmerEngine::Impl {
+             }
+ 
+             // Allocate KV caches: either Paged Multi-Request pools (parallel_slots > 1) or Solo pools (C1).
+-            const size_t global_row_bytes = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+-            const size_t swa_row_bytes    = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
++            const size_t global_k_row_bytes = kv_k_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
++            const size_t global_v_row_bytes = kv_v_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
++            const size_t swa_row_bytes      = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+             int can_map_host_kv = 0;
+             (void)cudaDeviceGetAttribute(&can_map_host_kv, cudaDevAttrCanMapHostMemory, d);
+             size_t host_kv_pin_rem = static_cast<size_t>(plan.pinned_kv_budget_bytes);
+@@ -3095,7 +3125,7 @@ struct GlimmerEngine::Impl {
+                                                   : 0ull;
+                     free_b = std::min<size_t>(free_b, static_cast<size_t>(sim_free));
+                 }
+-                const uint64_t bytes_per_page_1layer = 2ull * 64ull * static_cast<uint64_t>(global_row_bytes);
++                const uint64_t bytes_per_page_1layer = 64ull * static_cast<uint64_t>(global_k_row_bytes + global_v_row_bytes);
+                 const uint64_t bytes_per_page_all =
+                     static_cast<uint64_t>(std::max(1, n_global_layers)) * bytes_per_page_1layer;
+                 uint64_t reserve_b = std::min<uint64_t>(
+@@ -3159,14 +3189,15 @@ struct GlimmerEngine::Impl {
+                 kv_pool.init(total_phys_pages, parallel_slots, max_pages_per_slot, 64);
+                 w.paged_global_k.assign(static_cast<size_t>(n_global_layers), nullptr);
+                 w.paged_global_v.assign(static_cast<size_t>(n_global_layers), nullptr);
+-                const size_t pool_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
++                const size_t pool_k_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_k_row_bytes;
++                const size_t pool_v_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_v_row_bytes;
+                 for (int g = 0; g < n_global_layers; ++g) {
+                     if (g < res_global) {
+-                        w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+-                        w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
++                        w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_k_layer_bytes);
++                        w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_v_layer_bytes);
+                     } else {
+-                        uint8_t* hk = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
+-                        uint8_t* hv = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
++                        uint8_t* hk = w.alloc_host_mapped_kv<uint8_t>(pool_k_layer_bytes, host_kv_pin_rem);
++                        uint8_t* hv = w.alloc_host_mapped_kv<uint8_t>(pool_v_layer_bytes, host_kv_pin_rem);
+                         if (!hk || !hv) {
+                             throw std::runtime_error("Host-mapped paged global KV allocation failed on global layer " +
+                                                      std::to_string(g));
+@@ -3194,12 +3225,14 @@ struct GlimmerEngine::Impl {
+                     const int g_idx = global_layer_idx[static_cast<size_t>(l)];
+                     const bool spill_to_host = is_full && (g_idx >= kv_resident_layers) && (can_map_host_kv != 0);
+                     const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
+-                    const size_t rb = is_full ? global_row_bytes : swa_row_bytes;
++                    const size_t rb_k = is_full ? global_k_row_bytes : swa_row_bytes;
++                    const size_t rb_v = is_full ? global_v_row_bytes : swa_row_bytes;
+                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
+-                    const size_t total_bytes = static_cast<size_t>(cap) * rb;
++                    const size_t total_k_bytes = static_cast<size_t>(cap) * rb_k;
++                    const size_t total_v_bytes = static_cast<size_t>(cap) * rb_v;
+                     if (spill_to_host) {
+-                        void* pk = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
+-                        void* pv = w.alloc_host_mapped_kv<uint8_t>(total_bytes, host_kv_pin_rem);
++                        void* pk = w.alloc_host_mapped_kv<uint8_t>(total_k_bytes, host_kv_pin_rem);
++                        void* pv = w.alloc_host_mapped_kv<uint8_t>(total_v_bytes, host_kv_pin_rem);
+                         if (!pk || !pv) {
+                             throw std::runtime_error("Host-mapped global KV allocation failed on layer " +
+                                                      std::to_string(l));
+@@ -3212,9 +3245,10 @@ struct GlimmerEngine::Impl {
+                             w.cache_v8[l] = static_cast<int8_t*>(pv);
+                         }
+                     } else if (elastic && is_full) {
+-                        const size_t init_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * rb;
+-                        if (!w.vmm_k[l].init(d, total_bytes, init_bytes) ||
+-                            !w.vmm_v[l].init(d, total_bytes, init_bytes)) {
++                        const size_t init_k_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * rb_k;
++                        const size_t init_v_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * rb_v;
++                        if (!w.vmm_k[l].init(d, total_k_bytes, init_k_bytes) ||
++                            !w.vmm_v[l].init(d, total_v_bytes, init_v_bytes)) {
+                             throw std::runtime_error("CUDA VMM elastic KV allocation failed on layer " +
+                                                      std::to_string(l));
+                         }
+@@ -3234,26 +3268,26 @@ struct GlimmerEngine::Impl {
+                         w.cache_k[l] = w.alloc<__half>(elems);
+                         w.cache_v[l] = w.alloc<__half>(elems);
+                     } else {
+-                        w.cache_k8[l] = w.alloc<int8_t>(total_bytes);
+-                        w.cache_v8[l] = w.alloc<int8_t>(total_bytes);
++                        w.cache_k8[l] = w.alloc<int8_t>(total_k_bytes);
++                        w.cache_v8[l] = w.alloc<int8_t>(total_v_bytes);
+                     }
+                 }
+                 if (elastic) {
+                     bool dev_has_vmm = false;
+-                    size_t min_mapped = SIZE_MAX;
++                    int min_cap_tok = max_ctx;
+                     for (int l = 0; l < cfg.n_layers; ++l) {
+                         if (model.layers[l].device != d || cfg.sw_pattern[l] != 0) continue;
+                         if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue;
+                         dev_has_vmm = true;
+-                        min_mapped = std::min(min_mapped, std::min(w.vmm_k[l].mapped_bytes, w.vmm_v[l].mapped_bytes));
++                        const int cap_k = (global_k_row_bytes > 0) ? static_cast<int>(w.vmm_k[l].mapped_bytes / global_k_row_bytes) : max_ctx;
++                        const int cap_v = (global_v_row_bytes > 0) ? static_cast<int>(w.vmm_v[l].mapped_bytes / global_v_row_bytes) : max_ctx;
++                        min_cap_tok = std::min(min_cap_tok, std::min(cap_k, cap_v));
+                     }
+                     if (dev_has_vmm) {
+                         // Commit initial VMM page-table and access updates before any stream capture or launch.
+                         GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                         GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+-                        const int dev_cap_tok = (global_row_bytes > 0)
+-                                                    ? std::min(max_ctx, static_cast<int>(min_mapped / global_row_bytes))
+-                                                    : max_ctx;
++                        const int dev_cap_tok = std::min(max_ctx, min_cap_tok);
+                         kv_mapped_tokens = (kv_mapped_tokens == 0) ? dev_cap_tok : std::min(kv_mapped_tokens, dev_cap_tok);
+                     }
+                 }
+@@ -5786,6 +5820,12 @@ struct GlimmerEngine::Impl {
+                     reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+                     w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                 break;
++            case KvMode::NvFp4V2:
++                kernels::k_qk_norm_rope_kv_nvfp4_v2<<<g, blk, 0, w.stream>>>(
++                    nullptr, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
++                    reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
++                    w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                break;
+             case KvMode::Fp16:
+             default:
+                 kernels::k_qk_norm_rope_kv<<<g, blk, 0, w.stream>>>(
+@@ -5843,6 +5883,12 @@ struct GlimmerEngine::Impl {
+                         reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
+                     break;
++                case KvMode::NvFp4V2:
++                    kernels::k_qk_norm_rope_kv_nvfp4_v2<<<g, blk, 0, w.stream>>>(
++                        w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
++                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                    break;
+                 case KvMode::Fp16:
+                 default:
+                     kernels::k_qk_norm_rope_kv<<<g, blk, 0, w.stream>>>(
+@@ -6165,6 +6211,32 @@ struct GlimmerEngine::Impl {
+                 }
+                 break;
+             }
++            case KvMode::NvFp4V2: {
++                auto* ck = reinterpret_cast<uint8_t*>(w.cache_k8[l]);
++                auto* cv = reinterpret_cast<uint8_t*>(w.cache_v8[l]);
++                if (T > 16) {
++                    kernels::launch_gqa_flash_prefill_nvfp4_v2(
++                        w.q, ck, cv, w.attn_out, w.d_pos, T,
++                        cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, attn_scale, w.sm_major, w.stream);
++                } else if (do_split) {
++                    if (use_fast_exp2) {
++                        kernels::k_gqa_attention_nvfp4_split_s1<2, true, true><<<g1, 256, 0, w.stream>>>(
++                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
++                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
++                    } else {
++                        kernels::k_gqa_attention_nvfp4_split_s1<2, false, true><<<g1, 256, 0, w.stream>>>(
++                            w.q, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
++                            w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale, splits);
++                    }
++                    kernels::launch_gqa_split_reduce(
++                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
++                        T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
++                } else {
++                    kernels::k_gqa_attention_nvfp4_w<true><<<dim3(static_cast<unsigned>(cfg.n_head), static_cast<unsigned>(T)), 256, 0, w.stream>>>(
++                        w.q, ck, cv, w.attn_out, w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true, attn_scale);
++                }
++                break;
++            }
+             case KvMode::Fp16:
+             default: {
+                 if (T > 16 && gqa16_std) {
+@@ -6878,12 +6950,14 @@ struct GlimmerEngine::Impl {
+     void ensure_kv_mapped(int needed_tokens) {
+         if (!elastic || paged_batch_active || needed_tokens <= kv_mapped_tokens) return;
+         const auto& cfg = model.cfg;
+-        const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
++        const size_t rb_k = kv_k_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
++        const size_t rb_v = kv_v_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+         const int target_tokens = std::min(max_ctx, needed_tokens);
+-        const size_t need_bytes = static_cast<size_t>(target_tokens) * rb;
++        const size_t need_k_bytes = static_cast<size_t>(target_tokens) * rb_k;
++        const size_t need_v_bytes = static_cast<size_t>(target_tokens) * rb_v;
+ 
+         size_t grow_dev[2] = {0, 0};
+-        size_t min_mapped = SIZE_MAX;
++        int min_mapped_tok = max_ctx;
+         bool has_vmm = false;
+         for (int l = 0; l < cfg.n_layers; ++l) {
+             if (cfg.sw_pattern[l] != 0) continue;
+@@ -6893,16 +6967,18 @@ struct GlimmerEngine::Impl {
+             has_vmm = true;
+             const size_t cur_k = w.vmm_k[l].mapped_bytes;
+             const size_t cur_v = w.vmm_v[l].mapped_bytes;
+-            min_mapped = std::min(min_mapped, std::min(cur_k, cur_v));
+-            if (need_bytes > cur_k) grow_dev[d] += (need_bytes - cur_k);
+-            if (need_bytes > cur_v) grow_dev[d] += (need_bytes - cur_v);
++            const int cap_k = (rb_k > 0) ? static_cast<int>(cur_k / rb_k) : max_ctx;
++            const int cap_v = (rb_v > 0) ? static_cast<int>(cur_v / rb_v) : max_ctx;
++            min_mapped_tok = std::min(min_mapped_tok, std::min(cap_k, cap_v));
++            if (need_k_bytes > cur_k) grow_dev[d] += (need_k_bytes - cur_k);
++            if (need_v_bytes > cur_v) grow_dev[d] += (need_v_bytes - cur_v);
+         }
+         if (!has_vmm) {
+             kv_mapped_tokens = max_ctx;
+             return;
+         }
+         if (grow_dev[0] == 0 && grow_dev[1] == 0) {
+-            kv_mapped_tokens = (rb > 0) ? std::min(max_ctx, static_cast<int>(min_mapped / rb)) : max_ctx;
++            kv_mapped_tokens = std::min(max_ctx, min_mapped_tok);
+             return;
+         }
+ 
+@@ -6931,18 +7007,18 @@ struct GlimmerEngine::Impl {
+         }
+ 
+         bool grew_dev[2] = {false, false};
+-        size_t new_min_mapped = SIZE_MAX;
++        int new_min_tok = max_ctx;
+         for (int l = 0; l < cfg.n_layers; ++l) {
+             if (cfg.sw_pattern[l] != 0) continue;
+             const int d = model.layers[l].device;
+             auto& w = ws[d];
+             if (!w.vmm_k[l].base || !w.vmm_v[l].base) continue; // host-mapped global layer
+             const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+-            bool ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
++            bool ok = w.vmm_k[l].ensure_mapped(need_k_bytes) && w.vmm_v[l].ensure_mapped(need_v_bytes);
+             if (!ok && !repacked_entries.empty()) {
+                 // Retry once after evicting additional repacked shadow headroom on device d.
+-                evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, need_bytes * 4u));
+-                ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
++                evict_repacked_for_bytes(d, std::max<size_t>(256ull << 20, (need_k_bytes + need_v_bytes) * 2u));
++                ok = w.vmm_k[l].ensure_mapped(need_k_bytes) && w.vmm_v[l].ensure_mapped(need_v_bytes);
+             }
+             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+             if (now > prev) {
+@@ -6954,7 +7030,9 @@ struct GlimmerEngine::Impl {
+                 cudaSetDevice(0);
+                 throw std::runtime_error("CUDA VMM elastic KV grow failed on layer " + std::to_string(l));
+             }
+-            new_min_mapped = std::min(new_min_mapped, std::min(w.vmm_k[l].mapped_bytes, w.vmm_v[l].mapped_bytes));
++            const int cap_k = (rb_k > 0) ? static_cast<int>(w.vmm_k[l].mapped_bytes / rb_k) : max_ctx;
++            const int cap_v = (rb_v > 0) ? static_cast<int>(w.vmm_v[l].mapped_bytes / rb_v) : max_ctx;
++            new_min_tok = std::min(new_min_tok, std::min(cap_k, cap_v));
+         }
+         for (int d = 0; d < model.num_gpus; ++d) {
+             if (!grew_dev[d]) continue;
+@@ -6962,9 +7040,7 @@ struct GlimmerEngine::Impl {
+             GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+         }
+         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+-        kv_mapped_tokens = (rb > 0 && new_min_mapped != SIZE_MAX)
+-                               ? std::min(max_ctx, static_cast<int>(new_min_mapped / rb))
+-                               : target_tokens;
++        kv_mapped_tokens = std::min(max_ctx, new_min_tok);
+     }
+ 
+     // ---- Penalties & Verification Helpers ----
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index 6ffcc3cf7..502cb3cc4 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -49,8 +49,9 @@ enum class KvMode {
+     Q8_0 = 1,
+     Q5_0 = 2,
+     Q4_0 = 3,
+-    Q4_1 = 4,   // Meta QAD-native asymmetric INT4 global KV (group 32, 320 B/layer/tok)
+-    NvFp4 = 5   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
++    Q4_1 = 4,    // Meta QAD-native asymmetric INT4 global KV (group 32, 320 B/layer/tok)
++    NvFp4 = 5,   // Meta QAD-native Blackwell FP4 global KV (1x16 E2M1+E4M3, 288 B/layer/tok)
++    NvFp4V2 = 6  // Asymmetric K=NVFP4 (144 B) + V=asym-2bit-blk128 (72 B), 216 B/layer/tok (-0.91 GiB @ 1M)
+ };
+ 
+ enum class VisionDeviceMode {
+diff --git a/engine/src/glimmer/glimmer_flash_attn_tc.cuh b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+index deb17573c..489b13100 100644
+--- a/engine/src/glimmer/glimmer_flash_attn_tc.cuh
++++ b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+@@ -30,10 +30,11 @@
+ namespace strata::glimmer::fatc {
+ 
+ // KV cache format IDs matching strata::glimmer::kernels::KvCacheFmt.
+-inline constexpr int kKvFp16  = 0;
+-inline constexpr int kKvQ8_0  = 1;
+-inline constexpr int kKvQ4_1  = 4;
+-inline constexpr int kKvNvFp4 = 5;
++inline constexpr int kKvFp16    = 0;
++inline constexpr int kKvQ8_0    = 1;
++inline constexpr int kKvQ4_1    = 4;
++inline constexpr int kKvNvFp4   = 5;
++inline constexpr int kKvNvFp4V2 = 6;
+ 
+ inline bool available(int sm_major, int sm_minor) noexcept {
+     (void)sm_minor;
+@@ -41,7 +42,8 @@ inline bool available(int sm_major, int sm_minor) noexcept {
+ }
+ 
+ inline bool supports_kv_fmt(int kv_fmt) noexcept {
+-    return kv_fmt == kKvFp16 || kv_fmt == kKvQ8_0 || kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4;
++    return kv_fmt == kKvFp16 || kv_fmt == kKvQ8_0 || kv_fmt == kKvQ4_1 ||
++           kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2;
+ }
+ 
+ namespace detail {
+@@ -83,10 +85,17 @@ __host__ __device__ __forceinline__ int kv_q4_1_stride(int n_kv) noexcept {
+     return (n_kv * kHeadDim / 32) * 20;
+ }
+ 
++template <bool V> struct BoolTag { static constexpr bool value = V; };
++
+ __host__ __device__ __forceinline__ int kv_nvfp4_stride(int n_kv) noexcept {
+     return (n_kv * kHeadDim / 16) * 9;
+ }
+ 
++// Asymmetric 2-bit per-head (block=128) Value layout: 4 B __half2(scale, min) + 32 B (8 x uint32_t) = 36 B/head.
++__host__ __device__ __forceinline__ int kv_v2_stride(int n_kv) noexcept {
++    return n_kv * 36;
++}
++
+ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+     const __half2 h = __floats2half2_rn(lo, hi);
+     return *reinterpret_cast<const uint32_t*>(&h);
+@@ -155,8 +164,8 @@ __device__ __forceinline__ void mma_f16_acc16_m16n8k16(
+ 
+ #endif // GLIMMER_FATC_SM80
+ 
+-// Decode 16 elements of one KV row (piece in 0..7) from Q8_0 / Q4_1 / NvFp4 into 2 x uint4 (16 FP16).
+-template <int KV_FMT>
++// Decode 16 elements of one KV row (piece in 0..7) from Q8_0 / Q4_1 / NvFp4 / NvFp4V2 into 2 x uint4 (16 FP16).
++template <int KV_FMT, bool IS_V = false>
+ __device__ __forceinline__ void decode_kv_piece16_to_h16(
+     const uint8_t* cache_ptr, int slot, int n_kv, int kvh, int piece,
+     uint4& out_lo8, uint4& out_hi8) {
+@@ -197,7 +206,22 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
+         }
+         out_lo8 = make_uint4(w[0], w[1], w[2], w[3]);
+         out_hi8 = make_uint4(w[4], w[5], w[6], w[7]);
+-    } else if constexpr (KV_FMT == kKvNvFp4) {
++    } else if constexpr (KV_FMT == kKvNvFp4V2 && IS_V) {
++        const int stride = kv_v2_stride(n_kv);
++        const uint8_t* hblk = cache_ptr + static_cast<size_t>(slot) * static_cast<size_t>(stride) + kvh * 36;
++        const float2 dm = __half22float2(__ldg(reinterpret_cast<const __half2*>(hblk)));
++        const uint32_t word = __ldg(reinterpret_cast<const uint32_t*>(hblk + 4) + piece);
++        uint32_t w[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const uint32_t q0 = (word >> (4 * i + 0)) & 3u;
++            const uint32_t q1 = (word >> (4 * i + 2)) & 3u;
++            w[i] = pack_h2(fmaf(static_cast<float>(q0), dm.x, dm.y),
++                           fmaf(static_cast<float>(q1), dm.x, dm.y));
++        }
++        out_lo8 = make_uint4(w[0], w[1], w[2], w[3]);
++        out_hi8 = make_uint4(w[4], w[5], w[6], w[7]);
++    } else if constexpr (KV_FMT == kKvNvFp4 || (KV_FMT == kKvNvFp4V2 && !IS_V)) {
+         const int stride = kv_nvfp4_stride(n_kv);
+         const uint8_t* cell = cache_ptr + static_cast<size_t>(slot) * static_cast<size_t>(stride);
+         const uint8_t* blk = cell + (kvh * 8 + piece) * 9;
+@@ -380,7 +404,8 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
+         cp_commit();
+     };
+ 
+-    auto load_kv_quant = [&](uint16_t (&s_dst)[BN][D], const uint8_t* g_ptr, int kt, int n_k) {
++    auto load_kv_quant = [&](auto is_v_tag, uint16_t (&s_dst)[BN][D], const uint8_t* g_ptr, int kt, int n_k) {
++        constexpr bool kIsV = decltype(is_v_tag)::value;
+         constexpr int kPasses = BN / 16;
+         const int piece = tid & 7;
+ #pragma unroll
+@@ -390,7 +415,7 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
+             uint4 hi8 = make_uint4(0u, 0u, 0u, 0u);
+             if (ki < n_k) {
+                 const int slot = sw_slot_fast(kt + ki, kv_cap, kv_mask);
+-                decode_kv_piece16_to_h16<KV_FMT>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
++                decode_kv_piece16_to_h16<KV_FMT, kIsV>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
+             }
+             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece)]) = lo8;
+             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece + 1)]) = hi8;
+@@ -405,7 +430,7 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
+     if (k_beg < k_end) {
+         const int n_k0 = min(BN, k_end - k_beg);
+         if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, k_beg, n_k0);
+-        else                             load_kv_quant(s_k, ck_u8, k_beg, n_k0);
++        else                             load_kv_quant(BoolTag<false>{}, s_k, ck_u8, k_beg, n_k0);
+     }
+ 
+     const int q_ld_r = warp * 16 + (lane & 15);
+@@ -585,13 +610,13 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
+         l_row1 += tl1;
+ 
+         if constexpr (KV_FMT == kKvFp16) cp_wait0();
+-        else                             load_kv_quant(s_v, cv_u8, kt, n_k);
++        else                             load_kv_quant(BoolTag<true>{}, s_v, cv_u8, kt, n_k);
+         __syncthreads();
+ 
+         if (kt + BN < k_end) {
+             const int n_kn = min(BN, k_end - (kt + BN));
+             if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, kt + BN, n_kn);
+-            else                             load_kv_quant(s_k, ck_u8, kt + BN, n_kn);
++            else                             load_kv_quant(BoolTag<false>{}, s_k, ck_u8, kt + BN, n_kn);
+         }
+ 
+         // O += P[16, BN] @ V[BN, 128] via ldmatrix.x4.trans + 419-TFLOPS FP16-accum TC.
+@@ -1119,7 +1144,8 @@ __global__ void __launch_bounds__((H_TILE * (QM / 16)) * 32, 1) k_flash_prefill_
+     const int k_beg = is_swa ? max(0, pos0 + q_base - sw_win + 1) : 0;
+     const int k_end = pos0 + q_end;
+ 
+-    auto load_kv_quant = [&](uint16_t (*s_dst)[D], const uint8_t* g_ptr, int kt, int n_k) {
++    auto load_kv_quant = [&](auto is_v_tag, uint16_t (*s_dst)[D], const uint8_t* g_ptr, int kt, int n_k) {
++        constexpr bool kIsV = decltype(is_v_tag)::value;
+         const int piece = tid & 7;
+         const int r0 = tid >> 3;
+ #pragma unroll
+@@ -1129,7 +1155,7 @@ __global__ void __launch_bounds__((H_TILE * (QM / 16)) * 32, 1) k_flash_prefill_
+             uint4 hi8 = make_uint4(0u, 0u, 0u, 0u);
+             if (ki < n_k) {
+                 const int slot = sw_slot_fast(kt + ki, kv_cap, kv_mask);
+-                decode_kv_piece16_to_h16<KV_FMT>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
++                decode_kv_piece16_to_h16<KV_FMT, kIsV>(g_ptr, slot, n_kv, kvh, piece, lo8, hi8);
+             }
+             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece)]) = lo8;
+             *reinterpret_cast<uint4*>(&s_dst[ki][swiz(ki, 2 * piece + 1)]) = hi8;
+@@ -1140,7 +1166,7 @@ __global__ void __launch_bounds__((H_TILE * (QM / 16)) * 32, 1) k_flash_prefill_
+     const uint8_t* cv_u8 = static_cast<const uint8_t*>(cache_v);
+ 
+     if (k_beg < k_end) {
+-        load_kv_quant(s_k, ck_u8, k_beg, min(BN, k_end - k_beg));
++        load_kv_quant(BoolTag<false>{}, s_k, ck_u8, k_beg, min(BN, k_end - k_beg));
+     }
+ 
+     const int q_ld_r = warp * 16 + (lane & 15);
+@@ -1298,11 +1324,11 @@ __global__ void __launch_bounds__((H_TILE * (QM / 16)) * 32, 1) k_flash_prefill_
+         l_row0 += tl0;
+         l_row1 += tl1;
+ 
+-        load_kv_quant(s_v, cv_u8, kt, n_k);
++        load_kv_quant(BoolTag<true>{}, s_v, cv_u8, kt, n_k);
+         __syncthreads();
+ 
+         if (kt + BN < k_end) {
+-            load_kv_quant(s_k, ck_u8, kt + BN, min(BN, k_end - (kt + BN)));
++            load_kv_quant(BoolTag<false>{}, s_k, ck_u8, kt + BN, min(BN, k_end - (kt + BN)));
+         }
+ 
+         // j2-outer, kk-inner P @ V: only 4 FP16 accum regs live at once (saves 28 regs -> 0 spills at 512T!).
+@@ -1410,8 +1436,8 @@ __device__ __forceinline__ void split_load_kv_tile(
+             uint4 vlo = make_uint4(0u, 0u, 0u, 0u), vhi = make_uint4(0u, 0u, 0u, 0u);
+             if (tile_lo + j < sp_end) {
+                 const int slot = sw_slot_fast(min_p0 + tile_lo + j, kv_cap, kv_mask);
+-                decode_kv_piece16_to_h16<KV_FMT>(ck, slot, n_kv, kvh, piece, klo, khi);
+-                decode_kv_piece16_to_h16<KV_FMT>(cv, slot, n_kv, kvh, piece, vlo, vhi);
++                decode_kv_piece16_to_h16<KV_FMT, false>(ck, slot, n_kv, kvh, piece, klo, khi);
++                decode_kv_piece16_to_h16<KV_FMT, true>(cv, slot, n_kv, kvh, piece, vlo, vhi);
+             }
+             *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 0]) = klo;
+             *reinterpret_cast<uint4*>(&sk[j][piece * 16 + 8]) = khi;
+@@ -1901,8 +1927,8 @@ __global__ void __launch_bounds__(256) k_stage_kv_to_fp16(
+     const int kvh = row_idx - tok * n_kv;
+ 
+     uint4 klo, khi, vlo, vhi;
+-    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_k), tok0 + tok, n_kv, kvh, piece, klo, khi);
+-    decode_kv_piece16_to_h16<KV_FMT>(static_cast<const uint8_t*>(cache_v), tok0 + tok, n_kv, kvh, piece, vlo, vhi);
++    decode_kv_piece16_to_h16<KV_FMT, false>(static_cast<const uint8_t*>(cache_k), tok0 + tok, n_kv, kvh, piece, klo, khi);
++    decode_kv_piece16_to_h16<KV_FMT, true>(static_cast<const uint8_t*>(cache_v), tok0 + tok, n_kv, kvh, piece, vlo, vhi);
+     const size_t dst_off = (static_cast<size_t>(tok) * n_kv + kvh) * kHeadDim + piece * 16;
+     *reinterpret_cast<uint4*>(out_k + dst_off + 0) = klo;
+     *reinterpret_cast<uint4*>(out_k + dst_off + 8) = khi;
+@@ -2082,8 +2108,8 @@ __global__ void __launch_bounds__(64, 4) k_gqa16_paged_splitk_tc(
+                 uint4 klo = make_uint4(0u, 0u, 0u, 0u), khi = make_uint4(0u, 0u, 0u, 0u);
+                 uint4 vlo = make_uint4(0u, 0u, 0u, 0u), vhi = make_uint4(0u, 0u, 0u, 0u);
+                 if (ok) {
+-                    decode_kv_piece16_to_h16<KV_FMT>(ck, phys_tok, n_kv, kvh, piece, klo, khi);
+-                    decode_kv_piece16_to_h16<KV_FMT>(cv, phys_tok, n_kv, kvh, piece, vlo, vhi);
++                    decode_kv_piece16_to_h16<KV_FMT, false>(ck, phys_tok, n_kv, kvh, piece, klo, khi);
++                    decode_kv_piece16_to_h16<KV_FMT, true>(cv, phys_tok, n_kv, kvh, piece, vlo, vhi);
+                 }
+                 *reinterpret_cast<uint4*>(&u.kv.k[j][piece * 16 + 0]) = klo;
+                 *reinterpret_cast<uint4*>(&u.kv.k[j][piece * 16 + 8]) = khi;
+@@ -2315,7 +2341,7 @@ inline bool launch_flash_prefill_gqa16_tc(
+     if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0u || (reinterpret_cast<uintptr_t>(out) & 7u) != 0u) return false;
+     if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u) return false;
+     if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+-    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
++    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
+ 
+     const bool use_bn64 = (sw_win <= 0 || sw_win > 2048);
+ 
+@@ -2414,21 +2440,23 @@ inline bool launch_flash_prefill_gqa16_tc(
+         }();
+         const int gqa = n_head / n_kv;
+         if (gqa_mode >= 256 && gqa >= 8 && (gqa % 8) == 0 && (n_head % 8) == 0) {
+-            static std::atomic<int8_t> s256_nvfp4[64]{}, s256_q41[64]{}, s256_q80[64]{};
++            static std::atomic<int8_t> s256_nvfp4[64]{}, s256_nvfp4v2[64]{}, s256_q41[64]{}, s256_q80[64]{};
+             const dim3 grid256(static_cast<unsigned>(n_head / 8), static_cast<unsigned>((T + 31) / 32));
+             bool fatal = false;
+-            if (kv_fmt == kKvNvFp4 && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4, 8, 32>, s256_nvfp4, 98304, grid256, 512, fatal)) return true;
+-            if (kv_fmt == kKvQ4_1  && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ4_1,  8, 32>, s256_q41,   98304, grid256, 512, fatal)) return true;
+-            if (kv_fmt == kKvQ8_0  && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ8_0,  8, 32>, s256_q80,   98304, grid256, 512, fatal)) return true;
++            if (kv_fmt == kKvNvFp4   && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4,   8, 32>, s256_nvfp4,   98304, grid256, 512, fatal)) return true;
++            if (kv_fmt == kKvNvFp4V2 && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4V2, 8, 32>, s256_nvfp4v2, 98304, grid256, 512, fatal)) return true;
++            if (kv_fmt == kKvQ4_1    && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ4_1,    8, 32>, s256_q41,     98304, grid256, 512, fatal)) return true;
++            if (kv_fmt == kKvQ8_0    && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ8_0,    8, 32>, s256_q80,     98304, grid256, 512, fatal)) return true;
+             if (fatal) return false;
+         }
+         if (gqa_mode >= 128 && gqa >= 4 && (gqa % 4) == 0 && (n_head % 4) == 0) {
+-            static std::atomic<int8_t> s128_nvfp4[64]{}, s128_q41[64]{}, s128_q80[64]{};
++            static std::atomic<int8_t> s128_nvfp4[64]{}, s128_nvfp4v2[64]{}, s128_q41[64]{}, s128_q80[64]{};
+             const dim3 grid128(static_cast<unsigned>(n_head / 4), static_cast<unsigned>((T + 31) / 32));
+             bool fatal = false;
+-            if (kv_fmt == kKvNvFp4 && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4, 4, 32>, s128_nvfp4, 65536, grid128, 256, fatal)) return true;
+-            if (kv_fmt == kKvQ4_1  && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ4_1,  4, 32>, s128_q41,   65536, grid128, 256, fatal)) return true;
+-            if (kv_fmt == kKvQ8_0  && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ8_0,  4, 32>, s128_q80,   65536, grid128, 256, fatal)) return true;
++            if (kv_fmt == kKvNvFp4   && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4,   4, 32>, s128_nvfp4,   65536, grid128, 256, fatal)) return true;
++            if (kv_fmt == kKvNvFp4V2 && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvNvFp4V2, 4, 32>, s128_nvfp4v2, 65536, grid128, 256, fatal)) return true;
++            if (kv_fmt == kKvQ4_1    && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ4_1,    4, 32>, s128_q41,     65536, grid128, 256, fatal)) return true;
++            if (kv_fmt == kKvQ8_0    && try_optin_smem_launch(detail::k_flash_prefill_gqa16_tc_quant_gqa<kKvQ8_0,    4, 32>, s128_q80,     65536, grid128, 256, fatal)) return true;
+             if (fatal) return false;
+         }
+     }
+@@ -2453,6 +2481,10 @@ inline bool launch_flash_prefill_gqa16_tc(
+                 detail::k_flash_prefill_gqa16_tc<kKvNvFp4, 64><<<grid, 128, 0, stream>>>(
+                     q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+                 break;
++            case kKvNvFp4V2:
++                detail::k_flash_prefill_gqa16_tc<kKvNvFp4V2, 64><<<grid, 128, 0, stream>>>(
++                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
++                break;
+             default:
+                 return false;
+         }
+@@ -2474,6 +2506,10 @@ inline bool launch_flash_prefill_gqa16_tc(
+                 detail::k_flash_prefill_gqa16_tc<kKvNvFp4, 32><<<grid, 128, 0, stream>>>(
+                     q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
+                 break;
++            case kKvNvFp4V2:
++                detail::k_flash_prefill_gqa16_tc<kKvNvFp4V2, 32><<<grid, 128, 0, stream>>>(
++                    q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, scale);
++                break;
+             default:
+                 return false;
+         }
+@@ -2514,7 +2550,7 @@ inline bool launch_gqa16_splitk_tc(
+     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(part_o)) & 7u) != 0u) return false;
+     if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u) return false;
+     if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+-    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
++    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
+ 
+     const int eff_stride = (split_stride > 0) ? split_stride : num_splits;
+ 
+@@ -2527,7 +2563,8 @@ inline bool launch_gqa16_splitk_tc(
+             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 1);  break;
+             case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 1);  break;
+             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 1);  break;
+-            case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 1); break;
++            case kKvNvFp4:   GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 1);   break;
++            case kKvNvFp4V2: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4V2, 1); break;
+             default: return false;
+         }
+     } else if (T <= 3) {
+@@ -2535,7 +2572,8 @@ inline bool launch_gqa16_splitk_tc(
+             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 2);  break;
+             case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 2);  break;
+             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 2);  break;
+-            case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 2); break;
++            case kKvNvFp4:   GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 2);   break;
++            case kKvNvFp4V2: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4V2, 2); break;
+             default: return false;
+         }
+     } else {
+@@ -2543,7 +2581,8 @@ inline bool launch_gqa16_splitk_tc(
+             case kKvFp16:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvFp16, 4);  break;
+             case kKvQ8_0:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ8_0, 4);  break;
+             case kKvQ4_1:  GLIMMER_FATC_SPLIT16_LAUNCH(kKvQ4_1, 4);  break;
+-            case kKvNvFp4: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 4); break;
++            case kKvNvFp4:   GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4, 4);   break;
++            case kKvNvFp4V2: GLIMMER_FATC_SPLIT16_LAUNCH(kKvNvFp4V2, 4); break;
+             default: return false;
+         }
+     }
+@@ -2581,7 +2620,7 @@ inline bool launch_stage_kv_to_fp16(
+     if (max_tokens <= 0 || tok0 < 0 || n_kv <= 0) return false;
+     if (((reinterpret_cast<uintptr_t>(out_k) | reinterpret_cast<uintptr_t>(out_v)) & 15u) != 0u) return false;
+     if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+-    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
++    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
+     const size_t total_threads = static_cast<size_t>(max_tokens) * static_cast<size_t>(n_kv) * 8u;
+     const unsigned blocks = static_cast<unsigned>((total_threads + 255u) / 256u);
+     switch (kv_fmt) {
+@@ -2594,6 +2633,9 @@ inline bool launch_stage_kv_to_fp16(
+         case kKvNvFp4:
+             detail::k_stage_kv_to_fp16<kKvNvFp4><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv, tok0);
+             break;
++        case kKvNvFp4V2:
++            detail::k_stage_kv_to_fp16<kKvNvFp4V2><<<blocks, 256, 0, stream>>>(cache_k, cache_v, out_k, out_v, d_pos, T, n_kv, tok0);
++            break;
+         default:
+             return false;
+     }
+@@ -2618,7 +2660,7 @@ inline bool launch_gqa16_paged_splitk_tc(
+     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(out)) & 7u) != 0u) return false;
+     if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u) return false;
+     if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+-    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
++    if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
+ 
+     const bool is_swa = (swa_cap > 0);
+     const int base_ctas = n_kv * B;
+@@ -2649,7 +2691,8 @@ inline bool launch_gqa16_paged_splitk_tc(
+             case kKvFp16:  GLIMMER_FATC_PAGED_LAUNCH(kKvFp16, true);  break;
+             case kKvQ8_0:  GLIMMER_FATC_PAGED_LAUNCH(kKvQ8_0, true);  break;
+             case kKvQ4_1:  GLIMMER_FATC_PAGED_LAUNCH(kKvQ4_1, true);  break;
+-            case kKvNvFp4: GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4, true); break;
++            case kKvNvFp4:   GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4, true);   break;
++            case kKvNvFp4V2: GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4V2, true); break;
+             default: return false;
+         }
+     } else {
+@@ -2657,7 +2700,8 @@ inline bool launch_gqa16_paged_splitk_tc(
+             case kKvFp16:  GLIMMER_FATC_PAGED_LAUNCH(kKvFp16, false);  break;
+             case kKvQ8_0:  GLIMMER_FATC_PAGED_LAUNCH(kKvQ8_0, false);  break;
+             case kKvQ4_1:  GLIMMER_FATC_PAGED_LAUNCH(kKvQ4_1, false);  break;
+-            case kKvNvFp4: GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4, false); break;
++            case kKvNvFp4:   GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4, false);   break;
++            case kKvNvFp4V2: GLIMMER_FATC_PAGED_LAUNCH(kKvNvFp4V2, false); break;
+             default: return false;
+         }
+     }
+diff --git a/engine/src/glimmer/glimmer_kernels.cuh b/engine/src/glimmer/glimmer_kernels.cuh
+index 8bdfbd1e1..d6785900b 100644
+--- a/engine/src/glimmer/glimmer_kernels.cuh
++++ b/engine/src/glimmer/glimmer_kernels.cuh
+@@ -12,12 +12,13 @@ namespace strata::glimmer::kernels {
+ 
+ // KV cache storage format identifier shared by fused writers and paged/split attention kernels.
+ enum class KvCacheFmt : int {
+-    Fp16  = 0,
+-    Q8_0  = 1,
+-    Q5_0  = 2,
+-    Q4_0  = 3,
+-    Q4_1  = 4,
+-    NvFp4 = 5,
++    Fp16    = 0,
++    Q8_0    = 1,
++    Q5_0    = 2,
++    Q4_0    = 3,
++    Q4_1    = 4,
++    NvFp4   = 5,
++    NvFp4V2 = 6,
+ };
+ 
+ // Pre-SM80 safe BF16 <-> FP32 bit-shift shims (works cleanly on SM70/SM75 as well as SM80+).
+@@ -2979,6 +2980,80 @@ __device__ __forceinline__ float4 kv_nvfp4_ld4_cs(const uint8_t* blk, int elem0)
+         nvfp4_e2m1_deq(b1 >> 4,   half_s));
+ }
+ 
++// Asymmetric 2-bit per-head (block=128) Value layout (NvFp4V2):
++//   bytes 0..3:  __half2(scale_h, min_h) where scale = (vmax - vmin) / 3.0f
++//   bytes 4..35: 32 bytes (8 x uint32_t), 4 elements per byte in LSB-first 2-bit order
++// Total: 36 B/head (72 B/tok for n_kv=2, 4-byte aligned, -50% vs NVFP4 V).
++__host__ __device__ __forceinline__ int kv_v2_stride(int n_kv, int head_dim) {
++    return n_kv * (head_dim / 128) * 36;
++}
++
++__device__ __forceinline__ float4 kv_v2_ld4(const uint8_t* hblk, int elem0) {
++    const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(hblk));
++    const uint8_t b = hblk[4 + (elem0 >> 2)];
++    return make_float4(
++        fmaf(static_cast<float>((b >> 0) & 3u), dm.x, dm.y),
++        fmaf(static_cast<float>((b >> 2) & 3u), dm.x, dm.y),
++        fmaf(static_cast<float>((b >> 4) & 3u), dm.x, dm.y),
++        fmaf(static_cast<float>((b >> 6) & 3u), dm.x, dm.y));
++}
++
++__device__ __forceinline__ float4 kv_v2_ld4_cs(const uint8_t* hblk, int elem0) {
++    const __half d_h = glimmer_ldcs_half(reinterpret_cast<const __half*>(hblk) + 0);
++    const __half m_h = glimmer_ldcs_half(reinterpret_cast<const __half*>(hblk) + 1);
++    const float d = __half2float(d_h);
++    const float m = __half2float(m_h);
++    const uint8_t b = glimmer_ldcs_u8(hblk + 4 + (elem0 >> 2));
++    return make_float4(
++        fmaf(static_cast<float>((b >> 0) & 3u), d, m),
++        fmaf(static_cast<float>((b >> 2) & 3u), d, m),
++        fmaf(static_cast<float>((b >> 4) & 3u), d, m),
++        fmaf(static_cast<float>((b >> 6) & 3u), d, m));
++}
++
++// 64-thread (2-warp) cooperative quantizer of s_vbuf[128] -> 36-byte asym 2-bit head block.
++__device__ __forceinline__ void kv_v2_store_head128(const float* s_vbuf, uint8_t* dst_head, int tid) {
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const float va = s_vbuf[tid];
++    const float vb = s_vbuf[tid + 64];
++    float vmin = fminf(va, vb);
++    float vmax = fmaxf(va, vb);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        vmin = fminf(vmin, __shfl_xor_sync(0xffffffffu, vmin, off));
++        vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, off));
++    }
++    __shared__ float sw_min[2];
++    __shared__ float sw_max[2];
++    if (lane == 0) {
++        sw_min[warp] = vmin;
++        sw_max[warp] = vmax;
++    }
++    __syncthreads();
++    const float gmin = fminf(sw_min[0], sw_min[1]);
++    const float gmax = fmaxf(sw_max[0], sw_max[1]);
++    const __half m_h = __float2half_rn(q81_finite_clamp(gmin));
++    const float m_f = __half2float(m_h);
++    const float range = fmaxf(0.0f, gmax - m_f);
++    const __half d_h = __float2half_rn(q81_finite_clamp(range * (1.0f / 3.0f)));
++    const float d_f = __half2float(d_h);
++    const float inv_d = (d_f > 0.0f) ? (1.0f / d_f) : 0.0f;
++    if (tid == 0) {
++        *reinterpret_cast<__half2*>(dst_head) = __halves2half2(d_h, m_h);
++    }
++    if (tid < 8) {
++        const int base = tid * 16;
++        uint32_t word = 0u;
++#pragma unroll
++        for (int j = 0; j < 16; ++j) {
++            const int q = (d_f > 0.0f) ? min(3, max(0, __float2int_rn((s_vbuf[base + j] - m_f) * inv_d))) : 0;
++            word |= (static_cast<uint32_t>(q) << (2 * j));
++        }
++        *reinterpret_cast<uint32_t*>(dst_head + 4 + tid * 4) = word;
++    }
++}
++
+ // Per-head QK-norm + conditional RoPE + Q4_1 KV cache writer.
+ // Grid: ((q ? n_head : 0) + n_kv, T), Block: 64 threads (head_dim=128).
+ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
+@@ -3187,6 +3262,102 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
+     }
+ }
+ 
++// Per-head QK-norm + conditional RoPE + NvFp4V2 (K=NVFP4, V=asym-2bit-blk128) KV cache writer.
++__global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4_v2(
++    float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
++    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
++    uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
++    const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
++    float eps, float rope_base, bool use_rope, int sw_win,
++    bool interleaved_rope = true) {
++    const int pos0 = *d_pos;
++    const int h = static_cast<int>(blockIdx.x);
++    const int row = static_cast<int>(blockIdx.y);
++    const int tid = static_cast<int>(threadIdx.x);
++    const bool is_q = (q != nullptr && h < n_head);
++    const int kv_h = (q != nullptr) ? (h - n_head) : h;
++    const int half_d = head_dim >> 1;
++    const int i0 = interleaved_rope ? (2 * tid) : tid;
++    const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++
++    float x0, x1;
++    if (is_q) {
++        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
++        x0 = qr[i0]; x1 = qr[i1];
++    } else {
++        const float* kr = k + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
++        x0 = kr[i0]; x1 = kr[i1];
++    }
++
++    float sq = x0 * x0 + x1 * x1;
++    __shared__ float warp_sq[2];
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++#pragma unroll
++    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
++    if (lane == 0) warp_sq[warp] = sq;
++    __syncthreads();
++    if (tid == 0) warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
++    __syncthreads();
++    const float inv = warp_sq[0];
++
++    const float* nw = is_q ? q_norm : k_norm;
++    x0 = x0 * inv * nw[i0];
++    x1 = x1 * inv * nw[i1];
++
++    if (use_rope) {
++        const float freq = rope_inv_freq(tid, head_dim, rope_base);
++        float sn, cs;
++        rope_sincos(pos0 + row, freq, sn, cs);
++        const float rx0 = x0 * cs - x1 * sn;
++        const float rx1 = x0 * sn + x1 * cs;
++        x0 = rx0; x1 = rx1;
++    }
++
++    if (is_q) {
++        float* qr = q + (static_cast<size_t>(row) * n_head + h) * head_dim;
++        qr[i0] = x0; qr[i1] = x1;
++    } else {
++        __shared__ float s_kbuf[128];
++        __shared__ float s_vbuf[128];
++        const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
++        s_kbuf[i0] = x0; s_kbuf[i1] = x1;
++        s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
++        __syncthreads();
++
++        const int abs_pos = pos0 + row;
++        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int k_stride = kv_nvfp4_stride(n_kv, head_dim);
++        const int v_stride = kv_v2_stride(n_kv, head_dim);
++        const int b_base = kv_h * (head_dim >> 4);
++        uint8_t* kcell = cache_k + static_cast<size_t>(slot) * k_stride;
++        uint8_t* vhead = cache_v + static_cast<size_t>(slot) * v_stride + kv_h * 36;
++
++        const int hw = tid >> 4;
++        const int gl = tid & 15;
++#pragma unroll
++        for (int pass = 0; pass < 2; ++pass) {
++            const int grp = hw * 2 + pass;
++            const float xf = s_kbuf[grp * 16 + gl];
++            float amax = fabsf(xf);
++#pragma unroll
++            for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++            uint8_t s_raw = nvfp4_f32_to_e4m3(amax * (1.0f / 6.0f));
++            if (amax > 0.0f && s_raw == 0u) s_raw = 1u;
++            const float sf = nvfp4_e4m3_to_f32(s_raw);
++            const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
++            const uint32_t nib = (sf > 0.0f) ? static_cast<uint32_t>(nvfp4_f32_to_e2m1(xf * inv_s)) : 0u;
++            const uint32_t nib_hi = __shfl_down_sync(0xffffffffu, nib, 1);
++            uint8_t* dst = kcell + (b_base + grp) * 9;
++            if (gl == 0) dst[0] = s_raw;
++            if ((gl & 1) == 0) {
++                dst[1 + (gl >> 1)] = static_cast<uint8_t>((nib & 0xFu) | ((nib_hi & 0xFu) << 4));
++            }
++        }
++        kv_v2_store_head128(s_vbuf, vhead, tid);
++    }
++}
++
+ // Warp-parallel Q4_1 GQA attention fallback. Grid: (n_head, T), Block: 256.
+ __global__ void __launch_bounds__(256) k_gqa_attention_q4_1_w(
+     const float* __restrict__ q,
+@@ -3260,7 +3431,8 @@ __global__ void __launch_bounds__(256) k_gqa_attention_q4_1_w(
+     }
+ }
+ 
+-// Warp-parallel NVFP4 GQA attention fallback. Grid: (n_head, T), Block: 256.
++// Warp-parallel NVFP4 / NvFp4V2 GQA attention fallback. Grid: (n_head, T), Block: 256.
++template <bool IS_V2 = false>
+ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
+     const float* __restrict__ q,
+     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+@@ -3273,6 +3445,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
+     const int row = static_cast<int>(blockIdx.y);
+     const int kvh = h / (n_head / n_kv);
+     const int stride = kv_nvfp4_stride(n_kv, head_dim);
++    const int v_stride = IS_V2 ? kv_v2_stride(n_kv, head_dim) : stride;
+     const int b_base = kvh * (head_dim >> 4);
+     const int pos = pos0 + row;
+     const int end_p = causal ? (pos + 1) : pos0;
+@@ -3297,8 +3470,14 @@ __global__ void __launch_bounds__(256) k_gqa_attention_nvfp4_w(
+         const float nm = fmaxf(m, s), corr = expf(m - nm), e = expf(s - nm);
+         l = l * corr + e;
+         m = nm;
+-        const uint8_t* vblk = cache_v + static_cast<size_t>(c) * stride + blk_idx * 9;
+-        const float4 vf = kv_nvfp4_ld4(vblk, j0);
++        float4 vf;
++        if constexpr (IS_V2) {
++            const uint8_t* vhead = cache_v + static_cast<size_t>(c) * v_stride + kvh * 36;
++            vf = kv_v2_ld4(vhead, 4 * lane);
++        } else {
++            const uint8_t* vblk = cache_v + static_cast<size_t>(c) * stride + blk_idx * 9;
++            vf = kv_nvfp4_ld4(vblk, j0);
++        }
+         a0 = fmaf(a0, corr, e * vf.x);
+         a1 = fmaf(a1, corr, e * vf.y);
+         a2 = fmaf(a2, corr, e * vf.z);
+@@ -3491,10 +3670,10 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_q4_1_split_s1(
+     }
+ }
+ 
+-// Split-KV + GQA-16 NVFP4 decode/verify attention (Stage 1, T=1..16).
+-// Loads each packed NVFP4 tile ONCE into SMEM and reuses across all 16 query heads per KV head.
++// Split-KV + GQA-16 NVFP4 / NvFp4V2 decode/verify attention (Stage 1, T=1..16).
++// Loads each packed tile ONCE into SMEM and reuses across all 16 query heads per KV head.
+ // Grid: (n_kv, (T + kRowTile - 1) / kRowTile, num_splits), Block: 256.
+-template <int kRowTile = 2, bool FAST_EX2 = false>
++template <int kRowTile = 2, bool FAST_EX2 = false, bool IS_V2 = false>
+ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
+     const float* __restrict__ q,
+     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+@@ -3584,9 +3763,14 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
+                 const int abs_k = min_p0 + p_base + tp;
+                 const int c = sw_slot_fast(abs_k, kv_cap, kv_mask);
+                 const uint8_t* kblk = cache_k + static_cast<size_t>(c) * stride + (blk_base + grp) * 9;
+-                const uint8_t* vblk = cache_v + static_cast<size_t>(c) * stride + (blk_base + grp) * 9;
+                 *reinterpret_cast<float4*>(&s_k[tp][4 * lane]) = kv_nvfp4_ld4_cs(kblk, elem0);
+-                *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) = kv_nvfp4_ld4_cs(vblk, elem0);
++                if constexpr (IS_V2) {
++                    const uint8_t* vhead = cache_v + static_cast<size_t>(c) * kv_v2_stride(n_kv, head_dim) + kvh * 36;
++                    *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) = kv_v2_ld4_cs(vhead, 4 * lane);
++                } else {
++                    const uint8_t* vblk = cache_v + static_cast<size_t>(c) * stride + (blk_base + grp) * 9;
++                    *reinterpret_cast<float4*>(&s_v[tp][4 * lane]) = kv_nvfp4_ld4_cs(vblk, elem0);
++                }
+             }
+         }
+         __syncthreads();
+@@ -3649,9 +3833,9 @@ __global__ void GLIMMER_GQA_SPLIT_LB k_gqa_attention_nvfp4_split_s1(
+     }
+ }
+ 
+-// Tensor Core (mma.m16n8k16, SM80+) FlashAttention-2 prefill for Q4_1 (IS_NVFP4=false) and NVFP4 (IS_NVFP4=true).
++// Tensor Core (mma.m16n8k16, SM80+) FlashAttention-2 prefill for Q4_1 / NVFP4 / NvFp4V2.
+ // Grid: ((T + 3) / 4, n_kv), Block: 128 (4 warps).
+-template <bool IS_NVFP4>
++template <bool IS_NVFP4, bool IS_V2 = false>
+ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_qad(
+     const float* __restrict__ q,
+     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+@@ -3722,11 +3906,17 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_qad(
+                 const int blk_idx = b_base + (elem0 >> 4);
+                 const int j0 = elem0 & 15;
+                 const uint8_t* kblk = cache_k + static_cast<size_t>(slot) * stride + blk_idx * 9;
+-                const uint8_t* vblk = cache_v + static_cast<size_t>(slot) * stride + blk_idx * 9;
+                 kf0 = kv_nvfp4_ld4(kblk, j0);
+                 kf1 = kv_nvfp4_ld4(kblk, j0 + 4);
+-                vf0 = kv_nvfp4_ld4(vblk, j0);
+-                vf1 = kv_nvfp4_ld4(vblk, j0 + 4);
++                if constexpr (IS_V2) {
++                    const uint8_t* vhead = cache_v + static_cast<size_t>(slot) * kv_v2_stride(n_kv, head_dim) + kv_h * 36;
++                    vf0 = kv_v2_ld4(vhead, elem0);
++                    vf1 = kv_v2_ld4(vhead, elem0 + 4);
++                } else {
++                    const uint8_t* vblk = cache_v + static_cast<size_t>(slot) * stride + blk_idx * 9;
++                    vf0 = kv_nvfp4_ld4(vblk, j0);
++                    vf1 = kv_nvfp4_ld4(vblk, j0 + 4);
++                }
+             } else {
+                 const int blk_idx = b_base + (elem0 >> 5);
+                 const int j0 = elem0 & 31;
+@@ -3867,9 +4057,9 @@ __global__ void __launch_bounds__(128) k_gqa_flash_tc_prefill_qad(
+ #endif
+ }
+ 
+-// Non-TC FlashAttention prefill for Q4_1 / NVFP4 (SM70/SM75 compatible).
++// Non-TC FlashAttention prefill for Q4_1 / NVFP4 / NvFp4V2 (SM70/SM75 compatible).
+ // Grid: ((T + 3) / 4, 2 * n_kv), Block: 256 (8 warps).
+-template <bool IS_NVFP4>
++template <bool IS_NVFP4, bool IS_V2 = false>
+ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
+     const float* __restrict__ q,
+     const uint8_t* __restrict__ cache_k, const uint8_t* __restrict__ cache_v,
+@@ -3941,7 +4131,11 @@ __global__ void __launch_bounds__(256, 1) k_gqa_flash_prefill_qad(
+                 const int blk_idx = b_base + (elem0 >> 4);
+                 const int j0 = elem0 & 15;
+                 kf = kv_nvfp4_ld4(cache_k + static_cast<size_t>(slot) * stride + blk_idx * 9, j0);
+-                vf = kv_nvfp4_ld4(cache_v + static_cast<size_t>(slot) * stride + blk_idx * 9, j0);
++                if constexpr (IS_V2) {
++                    vf = kv_v2_ld4(cache_v + static_cast<size_t>(slot) * kv_v2_stride(n_kv, head_dim) + kv_h * 36, elem0);
++                } else {
++                    vf = kv_nvfp4_ld4(cache_v + static_cast<size_t>(slot) * stride + blk_idx * 9, j0);
++                }
+             } else {
+                 const int blk_idx = b_base + (elem0 >> 5);
+                 const int j0 = elem0 & 31;
+@@ -4038,6 +4232,22 @@ inline void launch_gqa_flash_prefill_nvfp4(
+     }
+ }
+ 
++inline void launch_gqa_flash_prefill_nvfp4_v2(
++    const float* q, const uint8_t* cache_k, const uint8_t* cache_v, float* out,
++    const int* d_pos, int T, int n_head, int n_kv, int head_dim,
++    int sw_win, int kv_cap, float scale, int sm_major, cudaStream_t stream) {
++    if (sm_major >= 8 && n_head == 32 && n_kv == 2 && head_dim == 128) {
++        k_gqa_flash_tc_prefill_qad<true, true><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(n_kv)), 128, 0, stream>>>(
++            q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
++    } else if (n_head == 32 && n_kv == 2 && head_dim == 128) {
++        k_gqa_flash_prefill_qad<true, true><<<dim3(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(2 * n_kv)), 256, 0, stream>>>(
++            q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, scale);
++    } else {
++        k_gqa_attention_nvfp4_w<true><<<dim3(static_cast<unsigned>(n_head), static_cast<unsigned>(T)), 256, 0, stream>>>(
++            q, cache_k, cache_v, out, d_pos, n_head, n_kv, head_dim, sw_win, kv_cap, true, scale);
++    }
++}
++
+ // Tensor Core (mma.m16n8k16) GQA-16:1 FlashAttention-2 prefill for head_dim=128, n_head=32, n_kv=2.
+ // Each warp handles 1 query token across all 16 query heads (M=16) simultaneously, keeping Q and P in registers.
+ // Grid: ((T + 3) / 4, n_kv), Block: 128 (4 warps).
+@@ -7150,6 +7360,32 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
+                 q41_blk(s_kbuf, kcell);
+                 q41_blk(s_vbuf, vcell);
+             }
++        } else if constexpr (FMT == KvCacheFmt::NvFp4V2) {
++            const int k_stride = kv_nvfp4_stride(n_kv, head_dim);
++            const int v_stride = kv_v2_stride(n_kv, head_dim);
++            const int b_base = kv_h * (head_dim >> 4);
++            uint8_t* kcell = static_cast<uint8_t*>(cache_k) + phys_slot * k_stride;
++            uint8_t* vhead = static_cast<uint8_t*>(cache_v) + phys_slot * v_stride + kv_h * 36;
++            const int hw = tid >> 4;
++            const int gl = tid & 15;
++#pragma unroll
++            for (int pass = 0; pass < 2; ++pass) {
++                const int grp = hw * 2 + pass;
++                const float xf = s_kbuf[grp * 16 + gl];
++                float amax = fabsf(xf);
++#pragma unroll
++                for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++                uint8_t s_raw = nvfp4_f32_to_e4m3(amax * (1.0f / 6.0f));
++                if (amax > 0.0f && s_raw == 0u) s_raw = 1u;
++                const float sf = nvfp4_e4m3_to_f32(s_raw);
++                const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
++                const uint32_t nib = (sf > 0.0f) ? static_cast<uint32_t>(nvfp4_f32_to_e2m1(xf * inv_s)) : 0u;
++                const uint32_t nib_hi = __shfl_down_sync(0xffffffffu, nib, 1);
++                uint8_t* dst = kcell + (b_base + grp) * 9;
++                if (gl == 0) dst[0] = s_raw;
++                if ((gl & 1) == 0) dst[1 + (gl >> 1)] = static_cast<uint8_t>((nib & 0xFu) | ((nib_hi & 0xFu) << 4));
++            }
++            kv_v2_store_head128(s_vbuf, vhead, tid);
+         } else if constexpr (FMT == KvCacheFmt::NvFp4) {
+             const int stride = kv_nvfp4_stride(n_kv, head_dim);
+             const int b_base = kv_h * (head_dim >> 4);
+@@ -7273,6 +7509,11 @@ inline void launch_qk_norm_rope_kv_stacked(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+                 n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+             break;
++        case KvCacheFmt::NvFp4V2:
++            k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4V2, false><<<grid, blk, 0, stream>>>(
++                q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++            break;
+     }
+ }
+ 
+@@ -7325,6 +7566,12 @@ inline void launch_qk_norm_rope_kv_stacked_paged(
+                 d_page_tables, max_pages_per_slot, page_size,
+                 n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
+             break;
++        case KvCacheFmt::NvFp4V2:
++            k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4V2, true><<<grid, blk, 0, stream>>>(
++                q, kv_stacked, q_norm, k_norm, cache_k, cache_v, nullptr, d_slot_ids, d_slot_pos,
++                d_page_tables, max_pages_per_slot, page_size,
++                n_head, n_kv, head_dim, eps, rope_base, is_local, swa_cap, interleaved_rope);
++            break;
+     }
+ }
+ 
+@@ -7910,6 +8157,15 @@ __device__ __forceinline__ void kv_load_vec4(
+         const uint8_t* vblk = static_cast<const uint8_t*>(cache_v) + phys_tok * stride + blk_idx * 20;
+         out_k = kv_q4_1_ld4_cs(kblk, elem0);
+         out_v = kv_q4_1_ld4_cs(vblk, elem0);
++    } else if constexpr (FMT == KvCacheFmt::NvFp4V2) {
++        const int k_stride = kv_nvfp4_stride(n_kv, head_dim);
++        const int v_stride = kv_v2_stride(n_kv, head_dim);
++        const int blk_idx = kvh * (head_dim >> 4) + ((4 * lane) >> 4);
++        const int elem0 = (4 * lane) & 15;
++        const uint8_t* kblk = static_cast<const uint8_t*>(cache_k) + phys_tok * k_stride + blk_idx * 9;
++        const uint8_t* vhead = static_cast<const uint8_t*>(cache_v) + phys_tok * v_stride + kvh * 36;
++        out_k = kv_nvfp4_ld4_cs(kblk, elem0);
++        out_v = kv_v2_ld4_cs(vhead, 4 * lane);
+     } else if constexpr (FMT == KvCacheFmt::NvFp4) {
+         const int stride = kv_nvfp4_stride(n_kv, head_dim);
+         const int blk_idx = kvh * (head_dim >> 4) + ((4 * lane) >> 4);
+@@ -8280,6 +8536,12 @@ inline void launch_gqa_paged_batched_decode(
+                     d_page_tables, max_pages_per_slot, page_size,
+                     B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
+                 break;
++            case KvCacheFmt::NvFp4V2:
++                detail::dispatch_paged_batched_decode_impl<KvCacheFmt::NvFp4V2, true>(
++                    q, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos,
++                    d_page_tables, max_pages_per_slot, page_size,
++                    B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
++                break;
+         }
+     } else {
+         switch (fmt) {
+@@ -8319,6 +8581,12 @@ inline void launch_gqa_paged_batched_decode(
+                     d_page_tables, max_pages_per_slot, page_size,
+                     B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
+                 break;
++            case KvCacheFmt::NvFp4V2:
++                detail::dispatch_paged_batched_decode_impl<KvCacheFmt::NvFp4V2, false>(
++                    q, cache_k, cache_v, attn_gate, out, d_slot_ids, d_slot_pos,
++                    d_page_tables, max_pages_per_slot, page_size,
++                    B, n_head, n_kv, head_dim, sw_win, swa_cap, scale, fast_ex2, stream);
++                break;
+         }
+     }
+ }
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index f1162a3de..bd0e060fb 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1570,6 +1570,7 @@ bool parse_kv_mode(const std::string& v, KvMode& out, bool swa_only) {
+     if (v == "q4_0" || v == "q4" || v == "Q4_0" || v == "Q4") { out = KvMode::Q4_0; return true; }
+     if (v == "q4_1" || v == "Q4_1") { out = KvMode::Q4_1; return true; }
+     if (v == "nvfp4" || v == "NVFP4" || v == "fp4" || v == "FP4") { out = KvMode::NvFp4; return true; }
++    if (v == "nvfp4_v2" || v == "NVFP4_V2" || v == "nvfp4v2" || v == "fp4v2") { out = KvMode::NvFp4V2; return true; }
+     return false;
+ }
+ 
+@@ -1594,7 +1595,7 @@ void print_usage() {
+               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
+               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
+               << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+-              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
++              << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4|nvfp4_v2]\n"
+               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
+               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
+               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+diff --git a/engine/src/glimmer/glimmer_planner.hpp b/engine/src/glimmer/glimmer_planner.hpp
+index 4316482c1..b8518fc2d 100644
+--- a/engine/src/glimmer/glimmer_planner.hpp
++++ b/engine/src/glimmer/glimmer_planner.hpp
+@@ -59,6 +59,7 @@ enum class GlimmerKvFormat : int {
+     Q4_1,
+     Nvfp4,
+     Q4_0,
++    Nvfp4V2,
+ };
+ 
+ enum class GlimmerDraftPolicy : int {
+@@ -120,9 +121,10 @@ inline const char* glimmer_kv_format_name(GlimmerKvFormat fmt) noexcept {
+         case GlimmerKvFormat::Q8_0:  return "q8_0";
+         case GlimmerKvFormat::Q5_0:  return "q5_0";
+         case GlimmerKvFormat::Q4_1:  return "q4_1";
+-        case GlimmerKvFormat::Nvfp4: return "nvfp4";
+-        case GlimmerKvFormat::Q4_0:  return "q4_0";
+-        default:                     return "auto";
++        case GlimmerKvFormat::Nvfp4:   return "nvfp4";
++        case GlimmerKvFormat::Q4_0:    return "q4_0";
++        case GlimmerKvFormat::Nvfp4V2: return "nvfp4_v2";
++        default:                       return "auto";
+     }
+ }
+ 
+@@ -271,9 +273,10 @@ inline double kv_bytes_per_token_per_layer(GlimmerKvFormat fmt) noexcept {
+         case GlimmerKvFormat::Q8_0:  return (elems / 32.0) * 34.0;         // 544 B
+         case GlimmerKvFormat::Q5_0:  return (elems / 32.0) * 22.0;         // 352 B
+         case GlimmerKvFormat::Q4_1:  return (elems / 32.0) * 20.0;         // 320 B
+-        case GlimmerKvFormat::Nvfp4: return (elems / 64.0) * 36.0;         // 288 B
+-        case GlimmerKvFormat::Q4_0:  return (elems / 32.0) * 18.0;         // 288 B
+-        default:                     return elems * 2.0;
++        case GlimmerKvFormat::Nvfp4:   return (elems / 64.0) * 36.0;         // 288 B
++        case GlimmerKvFormat::Q4_0:    return (elems / 32.0) * 18.0;         // 288 B
++        case GlimmerKvFormat::Nvfp4V2: return (elems / 128.0) * 54.0;        // 216 B (K=144 B + V=72 B)
++        default:                       return elems * 2.0;
+     }
+ }
+ 
+@@ -758,12 +761,17 @@ inline GlimmerPlacementPlan plan_glimmer_placement(const GlimmerPlacementRequest
+     //   otherwise                ->  32 MiB (safe for 8-12 GB cards & non-Blackwell GPUs)
+     if (!tile_deq_sized_in_batch) {
+         if (is_blackwell) {
++            const bool cap_1m_pool =
++                (!req.is_uma && n_gpus == 1 && plan.ctx > 524288 &&
++                 req.vram_bytes[0] > 0 && req.vram_bytes[0] <= 18ull * kGiB);
+             const uint64_t used_vram = fixed_vram + plan.total_gpu_ffn_bytes +
+                                        plan.global_kv_vram_bytes +
+                                        (plan.enable_bitplane_head ? kBitplaneHeadBytes : 0ull);
+             const uint64_t rem_vram = (total_usable_vram > used_vram) ? (total_usable_vram - used_vram) : 0ull;
+             const uint64_t per_gpu_headroom = rem_vram / static_cast<uint64_t>(n_gpus);
+-            if (per_gpu_headroom >= 512ull * kMiB) {
++            if (cap_1m_pool) {
++                plan.tile_deq_pool_bytes = 32ull * kMiB;
++            } else if (per_gpu_headroom >= 512ull * kMiB) {
+                 plan.tile_deq_pool_bytes = 160ull * kMiB;
+             } else if (per_gpu_headroom >= 256ull * kMiB) {
+                 plan.tile_deq_pool_bytes = 96ull * kMiB;
