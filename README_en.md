@@ -10,9 +10,12 @@ Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git 
 
 ---
 
-## Quick Start (Full-Kit Launcher)
+## Quick Start (Full-Kit Launchers)
 
-Use root **[`serve.ps1`](serve.ps1)** (Windows) or **[`serve.sh`](serve.sh)** (Linux) to apply patches, build the engine, download models, and launch an OpenAI-compatible 1M-context server in a single command.
+Two ready-to-use root launchers are provided for both Windows and Linux — **1M (`serve_1m`)** and **512K (`serve_512k`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
+
+- **`serve_1m`** (`1,048,576`): Full 1M context with 13/13 Global NVFP4 KV layers on GPU (recommended)
+- **`serve_512k`** (`524,288`): 512K context with extra free VRAM headroom for desktop multitasking
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
 
@@ -21,17 +24,19 @@ Use root **[`serve.ps1`](serve.ps1)** (Windows) or **[`serve.sh`](serve.sh)** (L
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-# 2. Apply patches -> build -> download models -> launch 1M OpenAI-compatible server (http://127.0.0.1:8080)
-.\serve.ps1 -Build -Download
+# 2. Apply patches -> build -> download models -> launch OpenAI-compatible server (http://127.0.0.1:8080)
+.\serve_1m.ps1 -Build -Download      # Full 1M context
+# .\serve_512k.ps1 -Build -Download  # 512K context
 ```
 
 Subsequent launches (once built and downloaded):
 
 ```powershell
-.\serve.ps1
+.\serve_1m.ps1                       # Full 1M launch
+.\serve_512k.ps1                     # 512K launch
 # Optional: enable SSD persistent KV cache / custom port / 256K llama.cpp engine
-.\serve.ps1 -DiskCacheDir .\kv_cache -Port 8080
-.\serve.ps1 -Engine llama -Ctx 262144
+.\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+.\serve_1m.ps1 -Engine llama -Ctx 262144
 ```
 
 ### Linux (Bash / CUDA 12.8+ / CMake)
@@ -40,8 +45,9 @@ Subsequent launches (once built and downloaded):
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve.sh
-./serve.sh --build --download
+chmod +x ./serve_1m.sh ./serve_512k.sh
+./serve_1m.sh --build --download      # Full 1M context
+# ./serve_512k.sh --build --download  # 512K context
 ```
 
 ---
@@ -64,8 +70,10 @@ Measured on Windows 11 x64, RTX 5080 16 GB, Meta DFlash-2 (`Q4_K`, `--host-selec
 
 ```text
 muse-strata-vram16gb-blackwell/
-├── serve.ps1            # Windows full-kit launcher (build / download / serve)
-├── serve.sh             # Linux full-kit launcher (build / download / serve)
+├── serve_1m.ps1         # Windows 1M (1,048,576) full-kit launcher
+├── serve_512k.ps1       # Windows 512K (524,288) full-kit launcher
+├── serve_1m.sh          # Linux 1M (1,048,576) full-kit launcher
+├── serve_512k.sh        # Linux 512K (524,288) full-kit launcher
 ├── vendor/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
@@ -73,6 +81,8 @@ muse-strata-vram16gb-blackwell/
 │   ├── strata/          # Ordered patch series (series.txt, 0001-0006)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
+│   ├── serve_core.ps1   # Shared Windows launcher implementation
+│   ├── serve_core.sh    # Shared Linux launcher implementation
 │   ├── apply_patches.ps1
 │   ├── build_strata.ps1
 │   └── build_llama.ps1

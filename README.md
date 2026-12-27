@@ -12,7 +12,10 @@
 
 ## クイックスタート（フルキット起動）
 
-ルート直下の **[`serve.ps1`](serve.ps1)**（Windows）または **[`serve.sh`](serve.sh)**（Linux）だけで、パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
+ルート直下に **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** と **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
+
+- **`serve_1m`** (`1,048,576`): フル 1M コンテキスト・Global NVFP4 KV 全 13/13 層 GPU 常駐（推奨）
+- **`serve_512k`** (`524,288`): 512K コンテキスト・他アプリ併用向けに VRAM 余力を広く確保
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
 
@@ -21,17 +24,19 @@
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-# 2. パッチ適用 → ビルド → モデル自動取得 → 1M OpenAI 互換サーバー起動 (http://127.0.0.1:8080)
-.\serve.ps1 -Build -Download
+# 2. パッチ適用 → ビルド → モデル自動取得 → OpenAI 互換サーバー起動 (http://127.0.0.1:8080)
+.\serve_1m.ps1 -Build -Download      # 1M コンテキストで起動
+# .\serve_512k.ps1 -Build -Download  # 512K コンテキストで起動
 ```
 
 2 回目以降の起動（ビルド・ダウンロード済みの場合）：
 
 ```powershell
-.\serve.ps1
+.\serve_1m.ps1                       # フル 1M 起動
+.\serve_512k.ps1                     # 512K 省メモリ起動
 # オプション例: SSD 永続 KV キャッシュ有効化 / ポート変更 / 256K llama.cpp モード
-.\serve.ps1 -DiskCacheDir .\kv_cache -Port 8080
-.\serve.ps1 -Engine llama -Ctx 262144
+.\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+.\serve_1m.ps1 -Engine llama -Ctx 262144
 ```
 
 ### Linux (Bash / CUDA 12.8+ / CMake)
@@ -40,8 +45,9 @@ cd muse-strata-vram16gb-blackwell
 git clone --recursive https://github.com/PyRin-c/muse-strata-vram16gb-blackwell.git
 cd muse-strata-vram16gb-blackwell
 
-chmod +x ./serve.sh
-./serve.sh --build --download
+chmod +x ./serve_1m.sh ./serve_512k.sh
+./serve_1m.sh --build --download      # 1M コンテキストで起動
+# ./serve_512k.sh --build --download  # 512K コンテキストで起動
 ```
 
 ---
@@ -64,8 +70,10 @@ chmod +x ./serve.sh
 
 ```text
 muse-strata-vram16gb-blackwell/
-├── serve.ps1            # Windows フルキット起動スクリプト（ビルド/モデル取得/サーバー起動）
-├── serve.sh             # Linux フルキット起動スクリプト（ビルド/モデル取得/サーバー起動）
+├── serve_1m.ps1         # Windows 1M (1,048,576) フルキット起動スクリプト
+├── serve_512k.ps1       # Windows 512K (524,288) フルキット起動スクリプト
+├── serve_1m.sh          # Linux 1M (1,048,576) フルキット起動スクリプト
+├── serve_512k.sh        # Linux 512K (524,288) フルキット起動スクリプト
 ├── vendor/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
@@ -73,6 +81,8 @@ muse-strata-vram16gb-blackwell/
 │   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0006)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
+│   ├── serve_core.ps1   # Windows 共通起動本体
+│   ├── serve_core.sh    # Linux 共通起動本体
 │   ├── apply_patches.ps1
 │   ├── build_strata.ps1
 │   └── build_llama.ps1

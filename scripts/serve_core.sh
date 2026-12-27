@@ -9,14 +9,14 @@
 #   4. Launches the OpenAI-compatible (+ Anthropic /v1/messages & Web Chat UI) server
 #
 # Examples:
-#   ./serve.sh --build --download
-#   ./serve.sh
-#   ./serve.sh --disk-cache-dir ./kv_cache --port 8080
-#   ./serve.sh --engine llama --ctx 262144
+#   ./serve_1m.sh --build --download
+#   ./serve_512k.sh --build --download
+#   ./serve_1m.sh --disk-cache-dir ./kv_cache --port 8080
+#   ./serve_1m.sh --engine llama --ctx 262144
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 MODELS_DIR="${SCRIPT_DIR}/models"
 
@@ -54,7 +54,7 @@ DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-Usage: ./serve.sh [options]
+Usage: ./serve_1m.sh [options]  |  ./serve_512k.sh [options]
 
 Options:
   --engine strata|llama        Inference engine (default: strata)
@@ -306,20 +306,20 @@ if [[ "${ENGINE}" == "strata" ]]; then
   ENGINE_BIN="${BUILD_DIR}/strata/strata-glimmer"
   [[ ! -x "${ENGINE_BIN}" && -x "${BUILD_DIR}/strata/Release/strata-glimmer" ]] && ENGINE_BIN="${BUILD_DIR}/strata/Release/strata-glimmer"
   if [[ ! -x "${ENGINE_BIN}" ]]; then
-    echo "[error] strata-glimmer not found at ${ENGINE_BIN}. Run: ./serve.sh --build" >&2
+    echo "[error] strata-glimmer not found at ${ENGINE_BIN}. Run: ./serve_1m.sh --build" >&2
     exit 1
   fi
 else
   ENGINE_BIN="${BUILD_DIR}/llama.cpp/bin/llama-server"
   [[ ! -x "${ENGINE_BIN}" && -x "${BUILD_DIR}/llama.cpp/bin/Release/llama-server" ]] && ENGINE_BIN="${BUILD_DIR}/llama.cpp/bin/Release/llama-server"
   if [[ ! -x "${ENGINE_BIN}" ]]; then
-    echo "[error] llama-server not found at ${ENGINE_BIN}. Run: ./serve.sh --engine llama --build" >&2
+    echo "[error] llama-server not found at ${ENGINE_BIN}. Run: ./serve_1m.sh --engine llama --build" >&2
     exit 1
   fi
 fi
 
 if [[ ! -f "${RESOLVED_MODEL}" ]]; then
-  echo "[error] Model GGUF not found at ${RESOLVED_MODEL}. Run: ./serve.sh --download (or pass --model-path FILE)" >&2
+  echo "[error] Model GGUF not found at ${RESOLVED_MODEL}. Run: ./serve_1m.sh --download (or pass --model-path FILE)" >&2
   exit 1
 fi
 

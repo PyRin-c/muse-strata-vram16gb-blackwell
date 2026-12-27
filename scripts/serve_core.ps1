@@ -8,11 +8,11 @@
       3. Automatically prepares a local Python .venv for Strata's OpenAI/Anthropic HTTP server if needed
       4. Launches the OpenAI-compatible (+ Anthropic /v1/messages & Web Chat UI) server at http://127.0.0.1:8080
 .EXAMPLE
-    .\serve.ps1 -Build -Download
-    .\serve.ps1
-    .\serve.ps1 -DiskCacheDir .\kv_cache -Port 8080
-    .\serve.ps1 -Engine llama -Ctx 262144
-    .\serve.ps1 -NoDraft -Ctx 1048576
+    .\serve_1m.ps1 -Build -Download
+    .\serve_512k.ps1 -Build -Download
+    .\serve_1m.ps1 -DiskCacheDir .\kv_cache -Port 8080
+    .\serve_1m.ps1 -Engine llama -Ctx 262144
+    .\serve_1m.ps1 -NoDraft
 #>
 [CmdletBinding()]
 param(
@@ -54,7 +54,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$RepoRoot     = $PSScriptRoot
+$RepoRoot     = Split-Path -Parent $PSScriptRoot
 $BuildDir     = Join-Path $RepoRoot "build"
 $ModelsRoot   = if ($ModelsDir) { $ModelsDir } else { Join-Path $RepoRoot "models" }
 $HfModelRepo  = "PyRin/muse-glimmer-1.5-pyrin-custom-v5"
@@ -209,17 +209,17 @@ if ($Download) {
 if ($Engine -eq "strata") {
     $EngineExe = Join-Path $BuildDir "strata\Release\strata-glimmer.exe"
     if (-not (Test-Path $EngineExe)) {
-        throw "strata-glimmer.exe not found at $EngineExe. Run: .\serve.ps1 -Build"
+        throw "strata-glimmer.exe not found at $EngineExe. Run: .\serve_1m.ps1 -Build"
     }
 } else {
     $EngineExe = Join-Path $BuildDir "llama.cpp\bin\Release\llama-server.exe"
     if (-not (Test-Path $EngineExe)) {
-        throw "llama-server.exe not found at $EngineExe. Run: .\serve.ps1 -Engine llama -Build"
+        throw "llama-server.exe not found at $EngineExe. Run: .\serve_1m.ps1 -Engine llama -Build"
     }
 }
 
 if (-not (Test-Path $ResolvedModel)) {
-    throw "Model GGUF not found at $ResolvedModel. Run: .\serve.ps1 -Download (or specify -ModelPath <path>)"
+    throw "Model GGUF not found at $ResolvedModel. Run: .\serve_1m.ps1 -Download (or specify -ModelPath <path>)"
 }
 
 $HasVision = ($ResolvedMmproj -and (Test-Path $ResolvedMmproj))

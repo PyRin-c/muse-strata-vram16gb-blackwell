@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Launch muse-strata-vram16gb-blackwell in 512K (524,288) context mode (Linux).
+# Accepts all options supported by scripts/serve_core.sh (--build, --download, --disk-cache-dir, --port, --dry-run, etc.).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CORE="${SCRIPT_DIR}/scripts/serve_core.sh"
+
+HAS_CTX=0
+HAS_HELP=0
+for arg in "$@"; do
+  case "${arg}" in
+    --ctx|--ctx=*) HAS_CTX=1 ;;
+    -h|--help)     HAS_HELP=1 ;;
+  esac
+done
+
+if [[ "${HAS_CTX}" -eq 1 || "${HAS_HELP}" -eq 1 ]]; then
+  exec "${CORE}" "$@"
+else
+  exec "${CORE}" --ctx 524288 "$@"
+fi
