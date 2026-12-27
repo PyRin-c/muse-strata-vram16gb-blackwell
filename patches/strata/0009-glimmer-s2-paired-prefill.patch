@@ -1,0 +1,264 @@
+diff --git a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+--- a/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
++++ b/engine/src/glimmer/glimmer_nvfp4_prefill.cuh
+@@ -1677,7 +1677,10 @@
+                            float* y_f32, int T, int N, int K,
+                            uint8_t* tile_pool, size_t panel_bytes, cudaStream_t stream,
+                            const float* d_act_scale = nullptr,
+-                           size_t total_pool_bytes = 0u, const uchar4* s1_table = nullptr) {
++                           size_t total_pool_bytes = 0u, const uchar4* s1_table = nullptr,
++                           const uint8_t* a2 = nullptr, const uint8_t* sf2 = nullptr,
++                           float* y2 = nullptr) {
++    if (a2 && (!sf2 || !y2 || d_act_scale || (T & 127))) return false;
+ #if GLIMMER_NVFP4LT_HAS_TOOLKIT
+     if (!lt || !raw_w || !a_fp4 || !a_sf || !y_f32 || !tile_pool) return false;
+     if (T <= 0 || N <= 0 || K < 32 || (N & 15) != 0 || (K & 31) != 0) return false;
+@@ -1760,6 +1763,9 @@
+                 return false;
+             }
+         }
++        // Same panel, geometry and accumulation order. Second input was quantized independently.
++        if (a2 && !cache.run_matmul(lt, lt_ws, lt_ws_bytes, w_fp4, w_sf, a2, sf2,
++                                    y2 + row0, T_al, tile_n, K, N, alpha, stream)) return false;
+         if (T_rem > 0) {
+             uint8_t* tail_sf = nullptr;
+             uint8_t* tail_y_raw = w_sf + sf_b;
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -1101,6 +1101,9 @@
+     nvfp4lt::NvFp4PlanCache nvfp4_cache;
+     uchar4* s1_table = nullptr;
+     uint64_t s1_calls = 0;
++    bool s2_joined = false;
++    int s2_mode = 0;
++    uint64_t s2_pairs = 0, s2_shared = 0;
+
+     // Dynamic tile dequantization pool (32 MiB tight GPUs, 96-160 MiB single-shot full-matrix Blackwell)
+     uint8_t* tile_deq_buf = nullptr;
+@@ -1244,6 +1247,11 @@
+         mxfp8_cache.clear();
+         if (s1_table) std::fprintf(stderr,"[s1] completed eligible projections: %llu\n",
+                                    static_cast<unsigned long long>(s1_calls));
++        if(s2_joined){
++            std::fprintf(stderr,"[s2] mode=%d pairs=%llu shared=%llu\n",s2_mode,
++                         (unsigned long long)s2_pairs,(unsigned long long)s2_shared);
++            s2_joined=false;
++        }
+         nvfp4_cache.clear();
+         ev_emb_h2d.reset();
+         ev_tok_h2d.reset();
+@@ -2981,7 +2989,13 @@
+
+             w.d_pos  = w.alloc<int>(1);
+             w.res    = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
+-            w.x_norm = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
++            const char* s2_env = std::getenv("GLIMMER_S2_PAIR");
++            if(w.s1_table && model.df_cfg.enabled && d == model.draft_device && s2_env &&
++               (*s2_env=='0' || *s2_env=='1' || *s2_env=='2') && s2_env[1]==0){
++                w.s2_joined=true;
++                w.s2_mode=*s2_env-'0';
++            }
++            w.x_norm = w.alloc<float>(static_cast<size_t>(kMaxChunk)*H*(w.s2_joined?6u:1u));
+
+             // Lifetime-aliased activation arenas (Arena A: Q/K/V/gate/attn_out & FFN gate/act; Arena B: branch & FFN up)
+             const size_t q_dim = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
+@@ -3071,7 +3085,8 @@
+             if (is_draft) {
+                 w.topk_part_cnt = w.alloc<uint8_t>(15u * 16u);
+                 const auto& dc = model.df_cfg;
+-                w.taps     = w.alloc<float>(static_cast<size_t>(kMaxChunk) * 5u * static_cast<size_t>(H));
++                w.taps = w.s2_joined ? w.x_norm + static_cast<size_t>(kMaxChunk)*H
++                                     : w.alloc<float>(static_cast<size_t>(kMaxChunk)*5u*H);
+                 w.df_ctx   = w.branch; // aliases Arena B
+                 w.df_delta = w.alloc<float>(static_cast<size_t>(kMaxDraft) * 1664u);
+                 w.df_prep  = w.alloc<float>(static_cast<size_t>(kMaxDraft) * static_cast<size_t>(H));
+@@ -6385,6 +6400,156 @@
+
+     // ---- Solo Forward Pass ----
+
++    // Only two whole, tap-free chunks. All dependencies are on w.stream.
++    bool s2_ready(int T) {
++        auto& w=ws[0];
++        const auto& c=model.cfg;
++        if (!w.s2_mode || !w.s1_table || !w.taps || !w.s2_joined ||
++            paged_batch_active || has_cpu_ffn || !flags.fuse_q8_epi || !can_gpu_embed() ||
++            prof_ops_active || model.num_gpus!=1 || parallel_slots!=1 || !model.df_cfg.enabled ||
++            model.draft_device!=0 || T!=kMaxChunk || (T!=512 && T!=1024) ||
++            c.n_layers!=52 || c.n_head!=32 || c.n_kv!=2 || c.head_dim!=128 ||
++            c.n_embd!=6656 || c.n_ff!=19968 || target_sw_win!=2048 ||
++            target_swa_ring_cap<target_sw_win+T || swa_kv_mode!=KvMode::Q8_0 ||
++            (global_kv_mode!=KvMode::NvFp4 && global_kv_mode!=KvMode::NvFp4V2)) return false;
++        auto ok=[&](const GpuMatrix& m,int k,int n) {
++            return m.d_ptr && m.n_in==k && m.n_out==n && !m.packed &&
++                (m.s1_iq_eligible || m.qtype==23) && will_use_nvfp4_lt(w,m,T);
++        };
++        for(int i=0;i<c.n_layers;++i) {
++            const auto& l=model.layers[i];
++            if (l.device!=0 || !l.wkv.d_ptr || l.wkv.qtype!=8 || l.wkv.n_in!=6656 ||
++                l.wkv.n_out!=512 || !will_use_mxfp8_lt(w,l.wkv,T)) return false;
++            if (i+1==c.n_layers) break;
++            if (!ok(l.wq,6656,4096) || !ok(l.wgate,6656,4096) || !ok(l.wo,4096,6656) ||
++                !ok(l.wffn_gate,6656,19968) || !ok(l.wffn_up,6656,19968) ||
++                !ok(l.wffn_down,19968,6656)) {
++                std::fprintf(stderr,"[s2] unsupported layer %d types %d %d %d %d %d %d\n",
++                    i,l.wq.qtype,l.wgate.qtype,l.wo.qtype,l.wffn_gate.qtype,l.wffn_up.qtype,l.wffn_down.qtype);
++                return false;
++            }
++        }
++        return true;
++    }
++
++    void s2_forward(const int32_t* ids,int T,int pos) {
++        auto& w=ws[0];
++        const auto& c=model.cfg;
++        constexpr int H=6656,I=19968,D=4096;
++        const size_t h=size_t(T)*H;
++        // In units of T*H floats, shared_act has at least 2.5 units (max_k >= 5H).
++        // [0,1) holds two packed inputs including scales, [1,2) holds residual B.
++        // During KV, MXFP8 consumes [0,0.25), so save both WO inputs above it.
++        auto* scratch=reinterpret_cast<uint8_t*>(w.x_f16);
++        float* res[2]={w.res,reinterpret_cast<float*>(scratch+4*h)};
++        // x_norm and taps are a single allocation of 6 units; tap capture is off.
++        float* x[2]={w.x_norm,w.x_norm+h};
++        float* q[2]={w.q,w.x_norm+2*h};
++        float* gate[2]={w.attn_gate,w.x_norm+3*h};
++        float* br[2]={w.branch,w.branch+h};
++        float* fg[2]={w.ffn_g,w.x_norm};
++        float* fu[2]={w.ffn_u,w.x_norm+3*h};
++        const auto stream=w.stream;
++        const float scale=1.0f/std::sqrt(static_cast<float>(c.head_dim));
++        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++        for(int j=0;j<2;++j){
++            wait_h_tok();
++            std::memcpy(h_tok_ids.get(),ids+j*T,size_t(T)*sizeof(int32_t));
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_tok_ids,h_tok_ids.get(),size_t(T)*sizeof(int32_t),
++                                               cudaMemcpyHostToDevice,stream));
++            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(),stream));
++            h_tok_busy=true;
++            gather_embed_gpu(w,w.d_tok_ids,res[j],T,true);
++            kernels::launch_rmsnorm(res[j],model.layers[0].attn_norm.d_ptr,x[j],T,H,c.rms_eps,stream);
++        }
++        auto set_pos=[&](int j){
++            cur_pos0=pos+j*T;
++            kernels::k_set_int<<<1,1,0,stream>>>(w.d_pos,cur_pos0);
++        };
++        auto quant_x=[&](){
++            for(int j=0;j<2;++j){
++                auto* a=scratch+j*2*h;
++                if(!nvfp4lt::quant_f32_to_nvfp4_lt(x[j],T,H,a,a+h/2,stream))
++                    throw std::runtime_error("S2 norm quant failed");
++            }
++        };
++        auto matmul=[&](const GpuMatrix& m,float** y,bool wo=false){
++            const size_t off=size_t(m.n_in)*T/2;
++            uint8_t* a=scratch+(wo?h:0);
++            uint8_t* b=scratch+2*h;
++            const auto* table=m.s1_iq_eligible?w.s1_table:nullptr;
++            auto run=[&](uint8_t* in,float* dst,uint8_t* more,float* dst2){
++                if(!nvfp4lt::run_tiled_gemm(w.nvfp4_cache,w.lt,w.lt_ws,DeviceWorkspace::kLtWsBytes,
++                    m.qtype,m.d_ptr,1.0f,in,in+off,dst,T,m.n_out,m.n_in,w.tile_deq_buf,
++                    w.tile_deq_panel_bytes,stream,nullptr,w.tile_deq_pool_bytes,table,
++                    more,more?more+off:nullptr,dst2)) throw std::runtime_error("S2 matmul failed");
++                if(table) ++w.s1_calls;
++            };
++            if(w.s2_mode==2){ // Identical schedule with sharing disabled for attribution.
++                run(a,y[0],nullptr,nullptr);
++                run(b,y[1],nullptr,nullptr);
++            }else{
++                run(a,y[0],b,y[1]);
++                ++w.s2_shared;
++            }
++        };
++        for(int l=0;l<c.n_layers;++l){
++            const auto& lw=model.layers[l];
++            const bool rope=c.sw_pattern[l]!=0;
++            const int win=rope?target_sw_win:0;
++            const int cap=rope?target_swa_ring_cap:0;
++            const auto kv=rope?swa_kv_mode:global_kv_mode;
++            const auto fmt=rope?swa_kv_fmt:global_kv_fmt;
++            if(l==c.n_layers-1){
++                for(int j=0;j<2;++j){
++                    set_pos(j);
++                    project(w,lw.wkv,x[j],w.k,T,false);
++                    write_solo_kv_only(w,l,lw,T,rope,cap,kv,fmt,true);
++                }
++                break;
++            }
++            quant_x();
++            matmul(lw.wq,q);
++            matmul(lw.wgate,gate);
++            // Never insert B into the rolling cache until A has consumed its own history.
++            for(int j=0;j<2;++j){
++                set_pos(j);
++                project(w,lw.wkv,x[j],w.k,T,false);
++                if(w.x_f16_fmt!=ActBufFormat::MxFp8) throw std::runtime_error("S2 KV fallback");
++                struct RestoreQ { float*& ptr; float* old; ~RestoreQ(){ptr=old;} } restore{w.q,w.q};
++                w.q=q[j];
++                run_solo_attention(w,l,lw,T,rope,win,cap,kv,fmt,true,scale);
++                auto* a=scratch+(1+j)*h;
++                if(!nvfp4lt::launch_attn_gate_quant_nvfp4_lt(w.attn_out,gate[j],T,D,
++                                                            a,a+size_t(T)*D/2,stream))
++                    throw std::runtime_error("S2 WO quant failed");
++            }
++            matmul(lw.wo,br,true);
++            for(int j=0;j<2;++j)
++                kernels::launch_residual_rmsnorm(res[j],br[j],lw.post_attn_norm.d_ptr,
++                    lw.ffn_norm.d_ptr,x[j],T,H,c.post_norm_eps,c.rms_eps,stream);
++            quant_x(); // Both norm outputs are dead before fg[1]/fu[1] overwrite x_norm and taps.
++            matmul(lw.wffn_gate,fg);
++            matmul(lw.wffn_up,fu);
++            for(int j=0;j<2;++j){
++                auto* a=scratch+j*2*h;
++                if(!nvfp4lt::launch_swiglu_quant_nvfp4_lt(fg[j],fu[j],T,I,
++                                                          a,a+size_t(T)*I/2,stream))
++                    throw std::runtime_error("S2 down quant failed");
++            }
++            matmul(lw.wffn_down,br);
++            for(int j=0;j<2;++j)
++                kernels::launch_residual_rmsnorm(res[j],br[j],lw.post_ffw_norm.d_ptr,
++                    model.layers[l+1].attn_norm.d_ptr,x[j],T,H,c.post_norm_eps,c.rms_eps,stream);
++        }
++        w.q8_1_valid=false;
++        w.x_f16_fmt=ActBufFormat::Invalid;
++        w.nvfp4_act_has_dyn_scale=false;
++        note_target_kv_write(pos,2*T);
++        ++w.s2_pairs;
++    }
++
++
+     void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
+         const auto& cfg = model.cfg;
+         const int H = cfg.n_embd;
+@@ -9262,7 +9427,13 @@
+
+     // Position 0: prefill prompt_ids, compute raw softcapped logits on the final prompt token (row L-1).
+     const int chunk_cap = impl_->solo_prefill_chunk_cap();
++    const bool pair_tf = impl_->s2_ready(chunk_cap);
+     for (int off = 0; off < n_prompt; off += chunk_cap) {
++        if(pair_tf && n_prompt-off >= 2*chunk_cap+2048){
++            impl_->s2_forward(prompt_ids.data()+off,chunk_cap,off);
++            off+=chunk_cap;
++            continue;
++        }
+         const int chunk = std::min(chunk_cap, n_prompt - off);
+         const bool is_last = (off + chunk == n_prompt);
+         impl_->forward_target(prompt_ids.data() + off, chunk, off,
+@@ -9445,7 +9616,17 @@
+     }
+     bool prefill_argmax_ready = false;
+     int32_t prefill_argmax_tok = 0;
++    // Preserve the original callback/cancel boundaries and prefix-cache semantics.
++    const bool pair_pp = !on_prefill && !reuse_prefix && !cached && pos0_override<0 &&
++                         !cache_prefix_override && use_dflash && impl_->s2_ready(chunk_cap);
+     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
++        if(pair_pp && pos+2*chunk_cap<=tap_start_pos && n_prompt-off >= 2*chunk_cap+2048){
++            impl_->s2_forward(prompt_ids.data()+off,chunk_cap,pos);
++            pos+=2*chunk_cap;
++            off+=chunk_cap;
++            impl_->draft_kv_valid_from=std::max(impl_->draft_kv_valid_from,static_cast<int64_t>(pos));
++            continue;
++        }
+         const int chunk = std::min(chunk_cap, n_prompt - off);
+         const bool is_last = (off + chunk == n_prompt);
+         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);

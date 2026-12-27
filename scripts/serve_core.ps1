@@ -19,6 +19,7 @@
 param(
     [ValidateSet("strata", "llama")]
     [string]$Engine = "strata",
+    [string]$StrataExe = "",
 
     [string]$ModelsDir = "",
     [string]$ModelPath = "",
@@ -179,6 +180,11 @@ function Resolve-StrataPython([string]$RequestedPython, [string]$ReqFile) {
     return $venvPy
 }
 
+# Allow isolated experimental builds without replacing the normal release binary.
+if ($StrataExe -and ($Engine -ne "strata" -or $Build)) {
+    throw "-StrataExe selects an existing Strata binary. Use it with -Engine strata and omit -Build."
+}
+
 # 1. Resolve model / mmproj / draft paths
 $ModelsRootAbs = Resolve-AbsPath $ModelsRoot
 $ResolvedModel  = if ($ModelPath)  { Resolve-AbsPath $ModelPath  } else { Join-Path $ModelsRootAbs $DefaultModelFile }
@@ -223,8 +229,8 @@ if ($Download) {
 
 # 4. Validate binary and model assets
 if ($Engine -eq "strata") {
-    $EngineExe = Join-Path $BuildDir "strata\Release\strata-glimmer.exe"
-    if (-not (Test-Path $EngineExe)) {
+    $EngineExe = if ($StrataExe) { Resolve-AbsPath $StrataExe } else { Join-Path $BuildDir "strata\Release\strata-glimmer.exe" }
+    if (-not (Test-Path -LiteralPath $EngineExe -PathType Leaf)) {
         throw "strata-glimmer.exe not found at $EngineExe. Run: .\serve_1m.ps1 -Build"
     }
 } else {
