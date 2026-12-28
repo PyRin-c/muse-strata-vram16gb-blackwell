@@ -24,6 +24,10 @@ param(
     [string]$ModelsDir = "",
     [string]$ModelPath = "",
     [string]$MmprojPath = "",
+    [ValidateSet("cpu", "gpu")]
+    [string]$VisionDevice = "cpu",
+    [ValidateSet("default", "4k", "4k-select12", "4k-spatial", "4k-ocr", "4k-detail")]
+    [string]$VisionProfile = $(if ($env:GLIMMER_VISION_PROFILE) { $env:GLIMMER_VISION_PROFILE } else { "default" }),
     [string]$DraftPath = "",
 
     [string]$HostAddr = "127.0.0.1",
@@ -180,6 +184,29 @@ function Resolve-StrataPython([string]$RequestedPython, [string]$ReqFile) {
     return $venvPy
 }
 
+$VisionProfile = $VisionProfile.ToLowerInvariant()
+$VisionDevice = $VisionDevice.ToLowerInvariant()
+if (($PSBoundParameters.ContainsKey("VisionDevice") -or $PSBoundParameters.ContainsKey("VisionProfile")) -and
+    ($Engine -ne "strata" -or $NoVision)) {
+    throw "-VisionDevice and -VisionProfile require Strata with vision enabled."
+}
+
+# Pass the profile only to the child process, including the Python server's worker.
+function Invoke-StrataWithVision([string]$Program, [string[]]$Arguments) {
+    $previousProfile = $env:GLIMMER_VISION_PROFILE
+    $previousFast = $env:GLIMMER_VISION_GPU_FAST
+    try {
+        if ($HasVision) {
+            $env:GLIMMER_VISION_PROFILE = $VisionProfile
+            if ($VisionDevice -eq "gpu") { $env:GLIMMER_VISION_GPU_FAST = "1" }
+        }
+        & $Program @Arguments
+    } finally {
+        $env:GLIMMER_VISION_PROFILE = $previousProfile
+        $env:GLIMMER_VISION_GPU_FAST = $previousFast
+    }
+}
+
 # Allow isolated experimental builds without replacing the normal release binary.
 if ($StrataExe -and ($Engine -ne "strata" -or $Build)) {
     throw "-StrataExe selects an existing Strata binary. Use it with -Engine strata and omit -Build."
@@ -299,7 +326,10 @@ if ($Engine -eq "strata") {
         $EngineArgs += @("--kv-init", "65536")
     }
     if ($HasVision) {
-        $EngineArgs += @("--mmproj", $ResolvedMmproj, "--vision-mode", "cpu")
+        $EngineArgs += @("--mmproj", $ResolvedMmproj, "--vision-mode", $VisionDevice)
+        if ($VisionDevice -eq "gpu" -or $VisionProfile -ne "default") {
+            Write-Host "[serve] Vision device=$VisionDevice profile=$VisionProfile (experimental)"
+        }
     }
     if ($HasDraft) {
         $EngineArgs += @("--draft", $ResolvedDraft)
@@ -319,7 +349,7 @@ if ($Engine -eq "strata") {
         Write-Host "[serve] Raw Strata engine mode: $EngineExe --serve $($EngineArgs -join ' ')" -ForegroundColor Cyan
         if ($DryRun) { exit 0 }
         New-Item -ItemType Directory -Force -Path $SpillDir | Out-Null
-        & $EngineExe --serve @EngineArgs
+        Invoke-StrataWithVision $EngineExe (@("--serve") + $EngineArgs)
         exit $LASTEXITCODE
     }
 
@@ -356,14 +386,14 @@ if ($Engine -eq "strata") {
     }
     if ($HasVision) {
         $CfgObj["glimmer_mmproj"]        = $ResolvedMmproj
-        $CfgObj["glimmer_vision_device"] = "cpu"
+        $CfgObj["glimmer_vision_device"] = $VisionDevice
     }
     if ($HasDraft) {
         $CfgObj["glimmer_draft"] = $ResolvedDraft
     }
 
     $draftLabel  = if ($HasDraft)  { Split-Path -Leaf $ResolvedDraft }  else { "OFF" }
-    $visionLabel = if ($HasVision) { "$(Split-Path -Leaf $ResolvedMmproj) (CPU, 0 VRAM)" } else { "OFF" }
+    $visionLabel = if ($HasVision) { "$(Split-Path -Leaf $ResolvedMmproj) ($VisionDevice, $VisionProfile)" } else { "OFF" }
     $cacheLabel  = if ($ResolvedDiskCache) {
         $retText = if ($CacheRetentionDays -gt 0) { "${CacheRetentionDays}d auto-purge" } else { "no expiry" }
         "$ResolvedDiskCache (${DiskCacheMaxMiB} MiB, min=${DiskCacheMinTokens} tok, $retText)"
@@ -400,7 +430,8 @@ if ($Engine -eq "strata") {
     $env:PYTHONPATH = $StrataTerminal
     $env:PYTHONUTF8 = "1"
     try {
-        & $PyExe -m serve.server --engine strata --config $CfgPath --host $HostAddr --port "$Port"
+        Invoke-StrataWithVision $PyExe @("-m", "serve.server", "--engine", "strata", "--config", $CfgPath,
+                                         "--host", $HostAddr, "--port", "$Port")
         exit $LASTEXITCODE
     } finally {
         $env:PYTHONPATH = $prevPyPath

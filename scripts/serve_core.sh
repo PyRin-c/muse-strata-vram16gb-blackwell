@@ -50,6 +50,9 @@ DO_BUILD=0
 DO_DOWNLOAD=0
 NO_DISK_CACHE=0
 NO_VISION=0
+VISION_DEVICE=cpu
+VISION_EXPLICIT=""
+VISION_PROFILE="${GLIMMER_VISION_PROFILE:-default}"
 NO_DRAFT=0
 NO_SUFFIX=0
 NO_ELASTIC=0
@@ -84,6 +87,8 @@ Options:
   --cuda-archs ARCH            CUDA architecture (default: 120a strata / 120 llama)
   --python PATH                Explicit Python 3.10+ interpreter for Strata HTTP server
   --no-vision                  Disable Vision encoder
+  --vision-device cpu|gpu      Strata vision backend (default cpu, gpu enables cuBLAS)
+  --vision-profile PROFILE     Strata default, 4k, 4k-select12, 4k-spatial, 4k-detail or 4k-ocr
   --no-draft                   Disable DFlash-2 speculative decoding
   --no-suffix                  Disable Strata Suffix speculative decoding
   --no-elastic                 Disable Strata elastic KV allocation
@@ -118,6 +123,8 @@ while [[ $# -gt 0 ]]; do
     --cuda-archs)            CUDA_ARCHS="$2"; shift 2 ;;
     --python)                PYTHON_EXE="$2"; shift 2 ;;
     --no-vision)             NO_VISION=1; shift ;;
+    --vision-device)         VISION_DEVICE="$2"; VISION_EXPLICIT=1; shift 2 ;;
+    --vision-profile)        VISION_PROFILE="$2"; VISION_EXPLICIT=1; shift 2 ;;
     --no-draft)              NO_DRAFT=1; shift ;;
     --no-suffix)             NO_SUFFIX=1; shift ;;
     --no-elastic)            NO_ELASTIC=1; shift ;;
@@ -130,6 +137,19 @@ done
 
 if [[ "${ENGINE}" != "strata" && "${ENGINE}" != "llama" ]]; then
   echo "[error] --engine must be 'strata' or 'llama' (got '${ENGINE}')" >&2
+  exit 1
+fi
+
+case "$VISION_DEVICE" in
+  cpu|gpu) ;;
+  *) echo "[error] --vision-device expects cpu or gpu" >&2; exit 1 ;;
+esac
+case "$VISION_PROFILE" in
+  default|4k|4k-select12|4k-spatial|4k-ocr|4k-detail) ;;
+  *) echo "[error] Unknown vision profile: $VISION_PROFILE" >&2; exit 1 ;;
+esac
+if [[ -n "$VISION_EXPLICIT" && ( "$ENGINE" != strata || "$NO_VISION" == 1 ) ]]; then
+  echo "[error] Vision options require Strata with vision enabled." >&2
   exit 1
 fi
 
@@ -403,7 +423,14 @@ if [[ "${ENGINE}" == "strata" ]]; then
     --kv-spill-dir "${SPILL_DIR}"
   )
   [[ "${NO_ELASTIC}" -eq 0 ]] && ENGINE_ARGS+=(--kv-init 65536)
-  [[ "${HAS_VISION}" -eq 1 ]] && ENGINE_ARGS+=(--mmproj "${RESOLVED_MMPROJ}" --vision-mode cpu)
+  if [[ "$HAS_VISION" -eq 1 ]]; then
+    ENGINE_ARGS+=(--mmproj "$RESOLVED_MMPROJ" --vision-mode "$VISION_DEVICE")
+    export GLIMMER_VISION_PROFILE="$VISION_PROFILE"
+    if [[ "$VISION_DEVICE" == gpu ]]; then export GLIMMER_VISION_GPU_FAST=1; fi
+    if [[ "$VISION_DEVICE" != cpu || "$VISION_PROFILE" != default ]]; then
+      echo "[serve] Vision device=$VISION_DEVICE profile=$VISION_PROFILE (experimental)"
+    fi
+  fi
   [[ "${HAS_DRAFT}" -eq 1 ]]  && ENGINE_ARGS+=(--draft "${RESOLVED_DRAFT}")
   if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then
     ENGINE_ARGS+=(
@@ -436,7 +463,7 @@ if [[ "${ENGINE}" == "strata" ]]; then
   echo "  Endpoint : http://${HOST_ADDR}:${PORT}/v1  (Web Chat: http://${HOST_ADDR}:${PORT}/)"
   echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, kv=${KV_GLOBAL}, chunk=${PREFILL_CHUNK}, effort=${REASONING_EFFORT})"
   echo "  DFlash-2 : $([[ "${HAS_DRAFT}" -eq 1 ]] && basename "${RESOLVED_DRAFT}" || echo OFF)"
-  echo "  Vision   : $([[ "${HAS_VISION}" -eq 1 ]] && echo "$(basename "${RESOLVED_MMPROJ}") (CPU, 0 VRAM)" || echo OFF)"
+  echo "  Vision   : $([[ "${HAS_VISION}" -eq 1 ]] && echo "$(basename "${RESOLVED_MMPROJ}") ($VISION_DEVICE, $VISION_PROFILE)" || echo OFF)"
   if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then
     RET_TEXT="$([[ "${CACHE_RETENTION_DAYS}" -gt 0 ]] && echo "${CACHE_RETENTION_DAYS}d auto-purge" || echo "no expiry")"
     echo "  SSD Cache: ${RESOLVED_DISK_CACHE} (${DISK_CACHE_MAX_MIB} MiB, min=${DISK_CACHE_MIN_TOKENS} tok, ${RET_TEXT})"
@@ -476,7 +503,7 @@ cfg = {
 }
 if has_vis == "1":
     cfg["glimmer_mmproj"] = mmproj
-    cfg["glimmer_vision_device"] = "cpu"
+    cfg["glimmer_vision_device"] = args[args.index("--vision-mode") + 1]
 if has_dr == "1":
     cfg["glimmer_draft"] = draft
 print(json.dumps(cfg, indent=2))
