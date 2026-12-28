@@ -1,0 +1,240 @@
+diff --git a/terminal/serve/muse_regions.py b/terminal/serve/muse_regions.py
+index 44bbb4a80..94cef3694 100644
+--- a/terminal/serve/muse_regions.py
++++ b/terminal/serve/muse_regions.py
+@@ -3,6 +3,8 @@ from __future__ import annotations
+
+ import base64
+ import io
++import os
++import time
+
+ from serve import muse_kind, muse_vision
+
+@@ -133,10 +135,19 @@ def plan(messages, option):
+     if option == 'auto':
+         option = {}
+     if not isinstance(option, dict) or set(option) - {
+-            'point', 'max_tokens_per_region', 'stop_after_match', 'expected_lines', 'expected_fields'}:
++            'point', 'max_tokens_per_region', 'stop_after_match', 'expected_lines', 'expected_fields',
++            'refine', 'max_regions'}:
+         raise ValueError('vision_regions expects "auto" or a supported region options object')
+     if type(option.get('stop_after_match', False)) is not bool:
+         raise ValueError('stop_after_match must be a boolean')
++    if (type(option.get('refine', False)) is not bool
++            or (option.get('refine') and not option.get('stop_after_match'))):
++        raise ValueError('refine requires stop_after_match and a boolean value')
++    if 'max_regions' in option and (not option.get('refine') or type(option['max_regions']) is not int
++                                    or not 1 <= option['max_regions'] <= MAX_REGIONS):
++        raise ValueError(f'max_regions requires refine and an integer from 1 to {MAX_REGIONS}')
++    if option.get('refine') and os.environ.get('GLIMMER_VISION_PROFILE') not in ('4k', '4k-spatial'):
++        raise ValueError('refine requires 4k-spatial or the 4k dense control')
+     if option.get('stop_after_match') and 'point' in option:
+         raise ValueError('choose either point or stop_after_match')
+     for key in ('expected_lines', 'expected_fields'):
+@@ -164,12 +175,87 @@ def plan(messages, option):
+     return image, kind, boxes, limit
+
+
++def _png(image):
++    buf = io.BytesIO()
++    image.save(buf, format='PNG', compress_level=1)
++    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
++
++
++def _overview(image, boxes):
++    """Fit each complete region into a labelled overview for the same V5 reader."""
++    from PIL import Image, ImageDraw, ImageFont
++    # Keep each region intact. Prefer a grid that retains more detail across
++    # all the candidate crops without enlarging any crop beyond source size.
++    def layout(cols):
++        rows = (len(boxes)+cols-1)//cols
++        w, h = 2240//cols-54, 1232//rows-12
++        if min(w, h) < 32:
++            return -1, 0, 0, 0
++        scales = [min(.80, w/(r-l), h/(b-t)) for l, t, r, b in boxes]
++        total = sum((r-l)*(b-t)*factor**2 for (l, t, r, b), factor in zip(boxes, scales))
++        cw = max(round((r-l)*scale) for (l, _, r, _), scale in zip(boxes, scales)) + 54
++        ch = max(54, max(round((b-t)*scale) for (_, t, _, b), scale in zip(boxes, scales)) + 12)
++        # Discount unused sheet area so a narrow, sparse page does not fill the budget.
++        return total - .12*cw*ch*cols*rows, cols, cw, ch
++    _, cols, cw, ch = max(layout(c) for c in range(1, len(boxes)+1))
++    sheet = Image.new('RGB', (cols*cw, ((len(boxes)+cols-1)//cols)*ch), '#ced8de')
++    pen = ImageDraw.Draw(sheet)
++    font = ImageFont.load_default(size=31)
++    for i, (l, t, r, b) in enumerate(boxes):
++        x, y = i%cols*cw, i//cols*ch
++        scale = min(.80, (cw-54)/(r-l), (ch-12)/(b-t))
++        tile = image.crop((l,t,r,b)).resize((max(1, round((r-l)*scale)), max(1, round((b-t)*scale))),
++                                           Image.Resampling.LANCZOS)
++        pen.rectangle((x+2, y+2, x+cw-3, y+ch-3), fill='white')
++        pen.rectangle((x+4, y+4, x+45, y+46), fill='#003578')
++        pen.text((x+25, y+24), chr(65+i), font=font, fill='white', anchor='mm')
++        sheet.paste(tile, (x+48, y+6))
++    return sheet
++
++
++def _choose(messages, image, boxes, run, limit, check_cancel):
++    start = time.perf_counter()
++    sheet = _overview(image, boxes)
++    question = ' '.join(p.get('text', '') for p in messages[-1]['content'] if p.get('type') == 'text')
++    prompt = ('This is an index of panels. Each has a white letter on a blue square at its upper left. '
++              'Find the panel that contains the information needed for the following task.\n'
++              + question + '\nOnly choose the panel. Do not answer the task yet. '
++              'Output just one panel letter from A to ' + chr(64+len(boxes)) + '.')
++    batch = [*messages[:-1], dict(role='user', content=[
++        dict(type='image', source=_png(sheet)), dict(type='text', text=prompt)])]
++    check_cancel()
++    result = run(batch, limit)
++    choice = result['choices'][0]
++    code = (choice['message'].get('content') or '').strip().upper()
++    index = ord(code)-65 if len(code) == 1 else -1
++    chosen = index if 0 <= index < len(boxes) and choice['finish_reason'] == 'stop' else None
++    return dict(size=list(sheet.size), available=len(boxes), selected=chosen,
++                profile=os.environ['GLIMMER_VISION_PROFILE'],
++                usage=result['usage'], finish_reason=choice['finish_reason'], seconds=time.perf_counter()-start)
++
++
+ def process(messages, option, budget, run, check_cancel):
+     """Re-enter ordinary preparation for each crop, with one completion budget."""
+     check_cancel()
+     image, kind, boxes, limit = plan(messages, option)
+     parts, answers = [], []
+-    remaining = budget if budget and budget > 0 else len(boxes)*limit
++    overview = None
++    refine = isinstance(option, dict) and option.get('refine') and kind != 'whole'
++    remaining = budget if budget and budget > 0 else len(boxes)*limit + (96 if refine else 0)
++    if refine:
++        # Reserve at least one full region response. If the user sets a small
++        # budget, spend it on reading instead of starting a second generation.
++        available = remaining - limit
++        if available >= 64:
++            overview = _choose(messages, image, boxes, run, min(96, available), check_cancel)
++            remaining -= overview['usage']['completion_tokens']
++            idx = overview['selected']
++            if idx is not None:
++                boxes = [boxes[idx], *boxes[:idx], *boxes[idx+1:]]
++        else:
++            overview = dict(available=len(boxes), selected=None, skipped='budget')
++        boxes = boxes[:option.get('max_regions', MAX_REGIONS)]
++        overview['capped'] = len(boxes) < overview['available']
+     # The prompt specifies NONE for absent fields. Never match against an answer key.
+     first = isinstance(option, dict) and option.get('stop_after_match', False) and kind != 'whole'
+     matched = None
+@@ -179,10 +265,7 @@ def process(messages, option, budget, run, check_cancel):
+             break
+         request = messages
+         if kind != 'whole':
+-            buf = io.BytesIO()
+-            image.crop(box).save(buf, format='PNG', compress_level=1)
+-            source = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+-            request = _replace_image(messages, source)
++            request = _replace_image(messages, _png(image.crop(box)))
+         result = run(request, min(remaining, limit) if kind != 'whole' else budget)
+         choice = result['choices'][0]
+         content = choice['message'].get('content') or ''
+@@ -207,12 +290,15 @@ def process(messages, option, budget, run, check_cancel):
+         output['choices'] = [dict(index=0, finish_reason=reason,
+                                   message=dict(role='assistant', content=text))]
+         output.pop('timings', None)
+-        usage = {k: sum(p['usage'][k] for p in parts)
++        calls = [overview, *parts] if overview and 'usage' in overview else parts
++        usage = {k: sum(p['usage'][k] for p in calls)
+                  for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')}
+         for field, key in [('prompt_tokens_details', 'cached_tokens'), ('completion_tokens_details', 'reasoning_tokens')]:
+-            usage[field] = {key: sum(p['usage'].get(field, {}).get(key, 0) for p in parts)}
++            usage[field] = {key: sum(p['usage'].get(field, {}).get(key, 0) for p in calls)}
+         output['usage'] = usage
+     output['vision_regions'] = dict(layout=kind, size=list(image.size), planned=len(boxes), parts=parts)
++    if overview is not None:
++        output['vision_regions']['overview'] = overview
+     if first:
+         output['vision_regions']['matched'] = matched
+     return output
+diff --git a/terminal/serve/test_muse_refine.py b/terminal/serve/test_muse_refine.py
+new file mode 100644
+index 000000000..c0cc9af5f
+--- /dev/null
++++ b/terminal/serve/test_muse_refine.py
+@@ -0,0 +1,81 @@
++"""Two-pass native Glimmer region tests. No model or separate text reader."""
++import os
++import sys
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from PIL import Image
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from serve import muse_regions as regions
++from serve.test_muse_regions import request, grid, completion
++
++
++@patch.dict(os.environ, GLIMMER_VISION_PROFILE='4k-spatial')
++class Refine(unittest.TestCase):
++    def setUp(self):
++        self.opt = dict(refine=True, stop_after_match=True, max_regions=1)
++        self.msg = request(grid())
++
++    def test_reuses_reader_and_preserves_prompt(self):
++        batches = []
++        def run(msg, limit):
++            batches.append((msg, limit))
++            return completion(10, 'D' if len(batches) == 1 else 'answer')
++
++        out = regions.process(self.msg, self.opt, 500, run, lambda: None)
++        self.assertEqual([n for _, n in batches], [96, 256])
++        self.assertIn('panel letter', batches[0][0][-1]['content'][1]['text'])
++        self.assertEqual(batches[1][0][-1]['content'][1]['text'], 'Read')
++        self.assertNotEqual(batches[0][0][-1]['content'][0], batches[1][0][-1]['content'][0])
++        self.assertEqual(out['choices'][0]['message']['content'], 'answer')
++        self.assertEqual(out['usage']['total_tokens'], 30)
++        self.assertEqual(out['usage']['completion_tokens'], 20)
++        meta = out['vision_regions']
++        self.assertEqual(meta['parts'][0]['box'], [646, 406, 1274, 794])
++        self.assertEqual(meta['overview']['selected'], 3)
++        self.assertTrue(meta['overview']['capped'])
++
++    def test_invalid_choice_is_never_an_answer(self):
++        for text in ('Z', 'NONE', '', 'a b', 'A, B', 'ABC', '123'):
++            seq = iter([text, 'NONE'])
++            out = regions.process(self.msg, self.opt, 400, lambda m, n: completion(1, next(seq)), lambda: None)
++            self.assertIsNone(out['vision_regions']['overview']['selected'])
++            self.assertEqual(out['vision_regions']['parts'][0]['box'], [6, 6, 634, 394])
++            self.assertEqual(out['choices'][0]['message']['content'], 'NONE')
++
++    def test_retry_does_not_repeat_a_box(self):
++        seq = iter(['A', 'NONE', 'yes'])
++        opt = dict(self.opt, max_regions=3)
++        out = regions.process(self.msg, opt, 500, lambda m, n: completion(4, next(seq)), lambda: None)
++        self.assertEqual(out['vision_regions']['matched'], 1)
++        self.assertEqual(len({tuple(p['box']) for p in out['vision_regions']['parts']}), 2)
++        self.assertEqual(out['usage']['completion_tokens'], 12)
++
++    def test_budget(self):
++        with patch.object(regions, '_choose', side_effect=AssertionError):
++            out = regions.process(self.msg, self.opt, 64, lambda m, n: completion(n, 'yes'), lambda: None)
++        self.assertEqual(out['vision_regions']['overview']['skipped'], 'budget')
++        self.assertEqual(out['usage']['completion_tokens'], 64)
++
++    def test_no_survey_on_small_or_legacy_requests(self):
++        with patch.object(regions, '_choose', side_effect=AssertionError):
++            for opt, msg in [(self.opt, request(Image.new('RGB', (64, 64)))), ('auto', self.msg)]:
++                out = regions.process(msg, opt, 500, lambda m, n: completion(1, 'ok'), lambda: None)
++                self.assertNotIn('overview', out['vision_regions'])
++
++    def test_invalid_options(self):
++        for opt in [dict(refine=True), dict(refine='yes'), dict(max_regions=1), dict(self.opt, point=[3, 4]),
++                    *[dict(self.opt, max_regions=n) for n in (False, 0, 25, 1.5)]]:
++            with self.assertRaises(ValueError):
++                regions.plan(self.msg, opt)
++        with patch.dict(os.environ, GLIMMER_VISION_PROFILE='default'), self.assertRaises(ValueError):
++            regions.plan(self.msg, self.opt)
++
++    def test_sheet_bounds(self):
++        img = Image.new('RGB', (2160, 3840))
++        for count in [2, 5, 24]:
++            sheet = regions._overview(img, [(0, 0, 300, 500)] * count)
++            self.assertLessEqual(sheet.width, 2240)
++            self.assertLessEqual(sheet.height, 1232)

@@ -1,0 +1,405 @@
+diff --git a/terminal/serve/muse_regions.py b/terminal/serve/muse_regions.py
+new file mode 100644
+index 000000000..44bbb4a80
+--- /dev/null
++++ b/terminal/serve/muse_regions.py
+@@ -0,0 +1,218 @@
++"""Opt-in region OCR for the native Glimmer reader. No model or cache changes."""
++from __future__ import annotations
++
++import base64
++import io
++
++from serve import muse_kind, muse_vision
++
++MAX_REGIONS = 24
++
++
++def _bands(mask):
++    import numpy as np
++    edges = np.flatnonzero(np.diff(np.r_[False, mask, False])).tolist()
++    return list(zip(edges[::2], edges[1::2]))
++
++
++def _grid(pixels):
++    """Rows of panels with the same x ranges, separated by exact background."""
++    from collections import Counter
++    import numpy as np
++    h, w = pixels.shape[:2]
++    border = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
++    bg = Counter(map(tuple, border)).most_common(1)[0][0]
++    ink = np.any(pixels != bg, axis=2)
++    rows = []
++    for t, b in _bands(ink.any(axis=1)):
++        if b-t < 112:
++            continue
++        spans = _bands(ink[t:b].any(axis=0))
++        if len(spans) > 1 and min(r-l for l, r in spans) >= 112:
++            rows.append((t, b, spans))
++    if len(rows) < 2 or any(row[2] != rows[0][2] for row in rows):
++        return []
++    cols = rows[0][2]
++    # Reject coincidental alignments that would discard a large part of a UI.
++    if (len(cols)*len(rows) > MAX_REGIONS or sum(b-t for t, b, _ in rows) < h*0.72
++            or sum(r-l for l, r in cols) < w*0.72):
++        return []
++    dx = min(14, min(b[0]-a[1] for a, b in zip(cols, cols[1:]))//2)
++    dy = min(14, min(b[0]-a[1] for a, b in zip(rows, rows[1:]))//2)
++    return [(max(0, l-dx), max(0, t-dy), min(w, r+dx), min(h, b+dy))
++            for t, b, spans in rows for l, r in spans]
++
++
++def _merge(spans, gap):
++    out = []
++    for left, right in spans:
++        if out and left - out[-1][1] <= gap:
++            out[-1] = out[-1][0], right
++        else:
++            out.append((left, right))
++    return out
++
++
++def _screen(gray):
++    """Cut near low-ink scanlines. Look for large column gutters inside each strip."""
++    import numpy as np
++    h, w = gray.shape
++    diff = np.abs(np.diff(gray, axis=1))
++    strokes = diff > 35
++    counts = strokes.sum(axis=1)
++    if np.count_nonzero(counts >= 16) < h//6:
++        return []
++    boxes = []
++    t = 0
++    while t < h:
++        b = h
++        if h-t > 680:
++            start, end = t+390, t+590
++            # Avoid cutting across glyphs. Prefer the middle of a blank run.
++            smooth = np.convolve(counts[start-4:end+4], np.ones(9), mode="valid")
++            costs = counts[start:end] * 10 + smooth + np.abs(np.arange(end-start)-100) / 16
++            b = start + int(costs.argmin())
++        # A thin vertical rule can otherwise bridge two columns.
++        xs = strokes[t:b].sum(axis=0)
++        runs = _merge(_bands(xs > 0), 205)
++        for l, r in runs:
++            if r-l < 4:
++                continue
++            ys = np.flatnonzero(strokes[t:b, l:r].any(axis=1))
++            top, bottom = t + int(ys[0]), t + int(ys[-1]) + 1
++            boxes.append((max(0, l-20), max(0, top-12), min(w, r+21), min(h, bottom+12)))
++        t = b
++    if not 1 < len(boxes) <= MAX_REGIONS:
++        return []
++    return sorted(boxes, key=lambda a: (a[1]//32, a[0]))
++
++
++def detect(image):
++    """Return a layout and half-open boxes in oriented image coordinates."""
++    import numpy as np
++    w, h = image.size
++    whole = ('whole', [(0, 0, w, h)])
++    if w*h <= 1024*28*28 or min(w, h) < 224:
++        return whole
++    pixels = np.asarray(image)
++    sample = pixels[::8, ::8]
++    # Photos, even on a flat canvas, rarely have a dominant *exact* palette.
++    _, freq = np.unique(sample.reshape(-1, 3), axis=0, return_counts=True)
++    if np.sort(freq)[-16:].sum() < 0.70*freq.sum():
++        return whole
++    gray = np.asarray(image.convert("L"), dtype=np.int16)
++    # Limit to document-like inputs. Do not mistake a letterboxed photo for a UI.
++    flat = (np.diff(gray, axis=1) == 0).mean()
++    if flat < 0.66:
++        return whole
++    grid = _grid(pixels)
++    if grid:
++        return 'grid', grid
++    screen = _screen(gray)
++    return ('screen', screen) if screen else whole
++
++
++def _replace_image(messages, value):
++    return [{**m, 'content': [{**p, 'source': value} if p.get('type') == 'image' else p
++                              for p in m['content']]} if isinstance(m.get('content'), list) else m
++            for m in messages]
++
++
++def plan(messages, option):
++    """Only process an inline still in the last user turn. Never open paths/URLs."""
++    try:
++        from PIL import Image
++        import numpy
++    except ImportError as e:
++        raise ValueError('vision_regions requires Pillow and NumPy in the Strata environment') from e
++    sources = [(i, p['source']) for i, m in enumerate(messages)
++               if isinstance(m.get('content'), list)
++               for p in m['content'] if p.get('type') == 'image']
++    if len(sources) != 1 or sources[0][0] != len(messages)-1 or messages[-1]['role'] != 'user':
++        raise ValueError('vision_regions requires one inline image in the final user message')
++    if option == 'auto':
++        option = {}
++    if not isinstance(option, dict) or set(option) - {
++            'point', 'max_tokens_per_region', 'stop_after_match', 'expected_lines', 'expected_fields'}:
++        raise ValueError('vision_regions expects "auto" or a supported region options object')
++    if type(option.get('stop_after_match', False)) is not bool:
++        raise ValueError('stop_after_match must be a boolean')
++    if option.get('stop_after_match') and 'point' in option:
++        raise ValueError('choose either point or stop_after_match')
++    for key in ('expected_lines', 'expected_fields'):
++        if key in option and (not option.get('stop_after_match') or type(option[key]) is not int
++                              or not 1 <= option[key] <= 4096):
++            raise ValueError(f'{key} requires stop_after_match and an integer from 1 to 4096')
++    limit = option.get('max_tokens_per_region', 256)
++    if type(limit) is not int or not 1 <= limit <= 4096:
++        raise ValueError('max_tokens_per_region must be an integer from 1 to 4096')
++    data = muse_kind.normalize_image(muse_vision.inline(sources[0][1]))
++    with Image.open(io.BytesIO(data)) as im:
++        image = im.convert('RGB')
++    kind, boxes = detect(image)
++    if 'point' in option:
++        point = option['point']
++        if (not isinstance(point, list) or len(point) != 2 or
++                not all(type(v) is int and 0 <= v < bound for v, bound in zip(point, image.size))):
++            raise ValueError('point must be [x, y] inside the image')
++        x, y = point
++        hits = [(l, t, r, b) for l, t, r, b in boxes if l <= x < r and t <= y < b]
++        if hits:
++            boxes = [min(hits, key=lambda a: (a[0]+a[2]-2*x)**2 + (a[1]+a[3]-2*y)**2)]
++        else:
++            kind, boxes = 'whole', [(0, 0, *image.size)]
++    return image, kind, boxes, limit
++
++
++def process(messages, option, budget, run, check_cancel):
++    """Re-enter ordinary preparation for each crop, with one completion budget."""
++    check_cancel()
++    image, kind, boxes, limit = plan(messages, option)
++    parts, answers = [], []
++    remaining = budget if budget and budget > 0 else len(boxes)*limit
++    # The prompt specifies NONE for absent fields. Never match against an answer key.
++    first = isinstance(option, dict) and option.get('stop_after_match', False) and kind != 'whole'
++    matched = None
++    for box in boxes:
++        check_cancel()
++        if remaining <= 0:
++            break
++        request = messages
++        if kind != 'whole':
++            buf = io.BytesIO()
++            image.crop(box).save(buf, format='PNG', compress_level=1)
++            source = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
++            request = _replace_image(messages, source)
++        result = run(request, min(remaining, limit) if kind != 'whole' else budget)
++        choice = result['choices'][0]
++        content = choice['message'].get('content') or ''
++        remaining -= result['usage']['completion_tokens']
++        parts.append(dict(box=list(box), text=content, finish_reason=choice['finish_reason'],
++                          usage=result['usage']))
++        answers.append(result)
++        if first and choice['finish_reason'] == 'stop' and content.strip() not in ('', 'NONE'):
++            if 'expected_lines' in option and sum(bool(line.strip()) for line in content.splitlines()) != option['expected_lines']:
++                continue
++            if 'expected_fields' in option and len(content.split()) != option['expected_fields']:
++                continue
++            matched = len(parts) - 1
++            break
++    output = answers[0].copy()
++    if first or len(answers) > 1 or len(answers) < len(boxes):
++        incomplete = matched is None and len(answers) < len(boxes)
++        reason = 'length' if incomplete or any(p['finish_reason'] == 'length' for p in parts) else 'stop'
++        text = '\n'.join(p['text'] for p in parts)
++        if first:
++            text = parts[matched]['text'] if matched is not None else ('NONE' if reason == 'stop' else '')
++        output['choices'] = [dict(index=0, finish_reason=reason,
++                                  message=dict(role='assistant', content=text))]
++        output.pop('timings', None)
++        usage = {k: sum(p['usage'][k] for p in parts)
++                 for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')}
++        for field, key in [('prompt_tokens_details', 'cached_tokens'), ('completion_tokens_details', 'reasoning_tokens')]:
++            usage[field] = {key: sum(p['usage'].get(field, {}).get(key, 0) for p in parts)}
++        output['usage'] = usage
++    output['vision_regions'] = dict(layout=kind, size=list(image.size), planned=len(boxes), parts=parts)
++    if first:
++        output['vision_regions']['matched'] = matched
++    return output
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 9f73c7238..40ced5cc8 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -10705,6 +10705,30 @@ def make_handler(svc: Service):
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
++            if "vision_regions" in req:
++                from serve import muse_regions
++                if not getattr(svc, "muse", False) or isinstance(svc.vision, MuseVision):
++                    raise ValueError("vision_regions requires the native Glimmer image reader")
++                if req.get("stream") or tools or force or use_mcp or validator is not None or req.get("strata_mcp"):
++                    raise ValueError("vision_regions requires non-streaming text output without tools or MCP")
++
++                def check_cancel():
++                    if cancel.is_set():
++                        raise ClientGone()
++
++                def read_region(batch, limit):
++                    ids, thinking, n = svc.prepare(batch, None, kw, limit, req=req, cancel=cancel)
++                    try:
++                        chunks = openai_chunks(svc, req, ids, thinking, None, n, cancel)
++                        response = openai_collect(self._capture(chunks, "openai"))
++                        check_cancel()
++                        return response
++                    finally:
++                        svc.drop_embeddings()
++
++                result = muse_regions.process(messages, req["vision_regions"], max_req,
++                                              read_region, check_cancel)
++                return self._json(200, result)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+diff --git a/terminal/serve/test_muse_regions.py b/terminal/serve/test_muse_regions.py
+new file mode 100644
+index 000000000..151c812e0
+--- /dev/null
++++ b/terminal/serve/test_muse_regions.py
+@@ -0,0 +1,140 @@
++"""Native Glimmer OCR regions. Tests do not load the model."""
++import base64
++import io
++from pathlib import Path
++import sys
++import unittest
++
++import numpy as np
++from PIL import Image, ImageDraw
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from serve import muse_regions as regions
++
++
++def grid():
++    image = Image.new('RGB', (1280, 800), 'white')
++    draw = ImageDraw.Draw(image)
++    for y in (20, 420):
++        for x in (20, 660):
++            draw.rectangle((x, y, x+599, y+359), fill='black')
++    return image
++
++
++def request(image):
++    buf = io.BytesIO()
++    image.save(buf, format='PNG')
++    source = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode()
++    return [dict(role='user', content=[dict(type='image', source=source), dict(type='text', text='Read')])]
++
++
++def completion(n, text):
++    return dict(choices=[dict(index=0, finish_reason='stop', message=dict(role='assistant', content=text))],
++                usage=dict(prompt_tokens=5, completion_tokens=n, total_tokens=5+n,
++                           prompt_tokens_details=dict(cached_tokens=2)))
++
++
++class Regions(unittest.TestCase):
++    def test_grid_row_major(self):
++        self.assertEqual(regions.detect(grid()), ('grid', [(6, 6, 634, 394), (646, 6, 1274, 394),
++                                                            (6, 406, 634, 794), (646, 406, 1274, 794)]))
++
++    def test_screen_cut_and_coverage(self):
++        im = Image.new('RGB', (1600, 1200), 'white')
++        draw = ImageDraw.Draw(im)
++        for y in range(30, 1160, 24):
++            for x in range(200, 850, 10):
++                draw.rectangle((x, y, x+3, y+15), fill='black')
++        kind, boxes = regions.detect(im)
++        self.assertEqual(kind, 'screen')
++        for y in range(30, 1160, 24):
++            self.assertTrue(any(l <= 200 and r >= 844 and t <= y and y+15 < b for l, t, r, b in boxes))
++
++    def test_whole(self):
++        rng = np.random.default_rng(31)
++        photo = Image.fromarray(rng.integers(0, 256, size=(900, 1200, 3), dtype=np.uint8))
++        for image in (Image.new('RGB', (256, 256)), Image.new('RGB', (1800, 900)), photo):
++            self.assertEqual(regions.detect(image), ('whole', [(0, 0, *image.size)]))
++
++    def test_point_and_padding(self):
++        m = request(grid())
++        self.assertEqual(regions.plan(m, {'point':[810, 550]})[2], [(646, 406, 1274, 794)])
++        self.assertEqual(regions.plan(m, {'point':[640, 400]})[1], 'whole')
++
++    def test_validate(self):
++        m = request(grid())
++        for value in (True, 'bad', {'stop_after_match': 1}, {'stop_after_match': True, 'point':[2, 2]},
++                      {'point':[-1, 55]}, {'point':[1280, 0]}, {'point':[False, 2]},
++                      {'max_tokens_per_region':0}, {'max_tokens_per_region':4097}, {'url':'x'}):
++            with self.subTest(option=value), self.assertRaises(ValueError):
++                regions.plan(m, value)
++        with self.assertRaises(ValueError):
++            regions.plan(m + m, 'auto')
++        m[0]['content'][0]['source'] = 'https://example.org/picture.png'
++        with self.assertRaises(ValueError):
++            regions.plan(m, 'auto')
++
++    def test_aggregation_and_cap(self):
++        m = request(grid())
++        seen = []
++
++        def run(msg, n):
++            self.assertNotEqual(m[0]['content'][0]['source'], msg[0]['content'][0]['source'])
++            self.assertEqual('Read', msg[0]['content'][1]['text'])
++            seen.append(n)
++            return completion(n, str(len(seen)))
++
++        result = regions.process(m, {'max_tokens_per_region':3}, 8, run, lambda: None)
++        self.assertEqual(seen, [3, 3, 2])
++        self.assertEqual(result['vision_regions']['planned'], 4)
++        self.assertEqual(result['choices'][0]['message']['content'], '1\n2\n3')
++        self.assertEqual(result['choices'][0]['finish_reason'], 'length')
++        self.assertEqual(result['usage']['total_tokens'], 23)
++        self.assertEqual(result['usage']['prompt_tokens_details']['cached_tokens'], 6)
++        self.assertEqual(m, request(grid()))
++        seen.clear()
++        regions.process(m, 'auto', -1, run, lambda: None)
++        self.assertEqual(seen, [256]*4)
++
++    def test_first_match_and_no_match(self):
++        m = request(grid())
++        replies = iter(['NONE', '   NONE  ', 'ok'])
++        opt = {'stop_after_match': True}
++        ans = regions.process(m, opt, 20, lambda msg, n: completion(2, next(replies)), lambda: None)
++        self.assertEqual(ans['vision_regions']['matched'], 2)
++        self.assertEqual(ans['choices'][0]['message']['content'], 'ok')
++        self.assertEqual(ans['usage']['completion_tokens'], 6)
++        self.assertEqual(ans['choices'][0]['finish_reason'], 'stop')
++        for budget, expected in ((20, 'NONE'), (2, '')):
++            ans = regions.process(m, opt, budget, lambda msg, n: completion(2, 'NONE'), lambda: None)
++            self.assertIsNone(ans['vision_regions']['matched'])
++            self.assertEqual(ans['choices'][0]['message']['content'], expected)
++            self.assertEqual(ans['choices'][0]['finish_reason'], 'length' if budget == 2 else 'stop')
++
++    def test_require_output_shape(self):
++        m = request(grid())
++        opt = {'stop_after_match': True, 'expected_lines': 2, 'expected_fields': 3}
++        replies = iter(['a b c', 'a\nb', 'a\n\nb c'])
++        ans = regions.process(m, opt, 80, lambda msg, n: completion(3, next(replies)), lambda: None)
++        self.assertEqual(ans['vision_regions']['matched'], 2)
++        self.assertEqual(ans['choices'][0]['message']['content'], 'a\n\nb c')
++        with self.assertRaises(ValueError):
++            regions.plan(m, {'expected_fields': 2})
++
++    def test_cancel(self):
++        calls = []
++
++        def cancel():
++            if calls:
++                raise InterruptedError
++
++        with self.assertRaises(InterruptedError):
++            regions.process(request(grid()), 'auto', 30, lambda m, n: calls.append(n) or completion(2, 'a'), cancel)
++        self.assertEqual(calls, [30])
++
++    def test_original_on_fallback(self):
++        m = request(Image.new('RGB', (320, 200)))
++        result = regions.process(m, 'auto', 700, lambda msg, n: completion(n, str(msg is m)), lambda: None)
++        self.assertEqual(result['choices'][0]['message']['content'], 'True')
++        self.assertEqual(result['usage']['completion_tokens'], 700)
++        self.assertEqual(result['vision_regions']['layout'], 'whole')

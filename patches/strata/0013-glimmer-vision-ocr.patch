@@ -1,0 +1,396 @@
+diff --git a/engine/src/glimmer/glimmer_vision.cpp b/engine/src/glimmer/glimmer_vision.cpp
+index 5a2f45795..7637bb533 100644
+--- a/engine/src/glimmer/glimmer_vision.cpp
++++ b/engine/src/glimmer/glimmer_vision.cpp
+@@ -6,6 +6,7 @@
+
+ #include "glimmer_runtime_flags.hpp"
+ #include "glimmer_vision.hpp"
++#include "glimmer_vision_document.hpp"
+ #include "glimmer_gguf.hpp"
+ #include "glimmer_host_dequant.hpp"
+ #include "glimmer_vision_kernels.hpp"
+@@ -955,7 +956,8 @@ void attention_heads_cpu(LinearContext& ctx,
+                          const float* q, const float* k, const float* v, float* attn_out,
+                          int P, int H, int head_dim, int n_head, float attn_scale,
+                          AlignedF32Buf& k_packed_buf, AlignedF32Buf& v_packed_buf,
+-                         int grid_w, int grid_h, bool spatial) {
++                         int grid_w, int grid_h, bool spatial,
++                         const vision_detail::DetailRegions& detail) {
+     const int MR = ctx.ops.mr;
+     const int NR = ctx.ops.nr;
+     constexpr int Bq = 48; // Exact multiple of MR=8, 6, 4
+@@ -965,7 +967,7 @@ void attention_heads_cpu(LinearContext& ctx,
+     const int regions_x = (grid_w + 7) / 8;
+     const int regions = regions_x * ((grid_h + 7) / 8);
+     const int compressed = (regions * 4 + Bk - 1) / Bk;
+-    const int keep = std::min(regions, 32);
++    const int keep = std::min(regions, 32 + detail.count);
+     const int n_kblocks = spatial ? regions + compressed : (P + Bk - 1) / Bk;
+     std::vector<float> log_count(spatial ? n_kblocks * Bk : 0);
+     const int n_qblocks = (P + Bq - 1) / Bq;
+@@ -1218,7 +1220,8 @@ void attention_heads_cpu(LinearContext& ctx,
+             for (int c = 0; c < 4; c++)
+                 if (log_count[regions * 64 + 4 * b + c] > -1e20f) best = std::max(best, logits[b * 4 + c]);
+             const int dx = b % regions_x - qx / 8, dy = b / regions_x - qy / 8;
+-            if (dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2) best = 1e30f;
++            if ((dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2) ||
++                (detail.count && detail.mask[b])) best = 1e30f;
+             rank[b] = {-best, b};
+         }
+         std::partial_sort(rank.begin(), rank.begin() + keep, rank.end());
+@@ -1449,7 +1452,7 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
+ #if defined(STRATA_VISION_CUDA) && !defined(STRATA_GLIMMER_HIP)
+         const char* profile_name = std::getenv("GLIMMER_VISION_PROFILE");
+         if (!vision_detail::parse_profile(profile_name, profile_)) {
+-            err = "GLIMMER_VISION_PROFILE expects default, 4k, 4k-select12 or 4k-spatial";
++            err = "GLIMMER_VISION_PROFILE expects default, 4k, 4k-select12, 4k-spatial, 4k-detail or 4k-ocr";
+             return false;
+         }
+         if (profile_ != vision_detail::Profile::Default) {
+@@ -1676,6 +1679,13 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         err = "4K vision requires CPU vision or GLIMMER_VISION_GPU_FAST=1";
+         return false;
+     }
++    vision_detail::DocumentGrid document;
++    const bool compact = profile == vision_detail::Profile::Document &&
++                         document.compact(raw, img_w, img_h, out_w, out_h);
++    if (profile == vision_detail::Profile::Document) {
++        std::fprintf(stderr, "[glimmer] OCR %s %dx%d -> %dx%d\n",
++                     compact ? "compact" : "dense", img_w, img_h, out_w, out_h);
++    }
+     const int grid_w = out_w / P;
+     const int grid_h = out_h / P;
+     const int max_grid = std::max(grid_w, grid_h);
+@@ -1708,6 +1718,17 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+             const int y_start = cidx * kRowChunk;
+             const int y_end = std::min(out_h, y_start + kRowChunk);
+             for (int y = y_start; y < y_end; ++y) {
++                if (compact) {
++                    for (int x = 0; x < out_w; ++x) {
++                        const int sx = document.cols[x], sy = document.rows[y];
++                        const size_t src = (sx < 0 || sy < 0) ? 0 : (size_t(sy) * img_w + sx) * 3;
++                        for (int c = 0; c < 3; ++c) {
++                            const float v = raw[src + c] / 255.0f;
++                            pix[(size_t(c) * out_h + y) * out_w + x] = (v - impl_->mean[c]) / impl_->std_v[c];
++                        }
++                    }
++                    continue;
++                }
+                 const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img_h) / static_cast<float>(out_h) - 0.5f;
+                 const int y0 = std::max(0, std::min(img_h - 1, static_cast<int>(std::floor(sy))));
+                 const int y1 = std::min(img_h - 1, y0 + 1);
+@@ -1769,6 +1790,11 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+             linear_batch_cpu(ctx, w1_mat, nullptr, patches.data(), x.data(), n_patches, /*accum_init=*/true);
+         }
+     }
++    vision_detail::DetailRegions detail;
++    if (profile == vision_detail::Profile::Detail) {
++        detail.select(patches.data(), grid_w, grid_h);
++        std::fprintf(stderr, "[glimmer] protected regions=%d\n", detail.count);
++    }
+     patches.clear();
+     patches.shrink_to_fit();
+
+@@ -1859,6 +1885,8 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         mv.n_embd = H;
+         mv.n_ff = I;
+         mv.profile = profile;
++        mv.detail_mask = detail.count ? detail.mask.data() : nullptr;
++        mv.detail_count = detail.count;
+         mv.n_layers = impl_->n_layers;
+         mv.n_head = n_head;
+         mv.merge_size = M;
+@@ -1998,7 +2026,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+             attention_heads_cpu(ctx, q.data(), k.data(), v.data(), attn_out.data(),
+                                 n_patches, H, head_dim, n_head, attn_scale,
+                                 attn_k_packed, attn_v_packed, grid_w, grid_h,
+-                                vision_detail::spatial_layer(profile, l));
++                                vision_detail::spatial_layer(profile, l), detail);
+         }
+         if (ctx.check_cancel()) { err = "cancelled"; return false; }
+
+diff --git a/engine/src/glimmer/glimmer_vision.hpp b/engine/src/glimmer/glimmer_vision.hpp
+index 733fe4618..aa81ce712 100644
+--- a/engine/src/glimmer/glimmer_vision.hpp
++++ b/engine/src/glimmer/glimmer_vision.hpp
+@@ -77,6 +77,8 @@ struct LayerView {
+
+ struct ModelView {
+     Profile profile = Profile::Default;
++    const uint8_t* detail_mask = nullptr;
++    int detail_count = 0;
+     int n_embd = 0;
+     int n_ff = 0;
+     int n_layers = 0;
+diff --git a/engine/src/glimmer/glimmer_vision_cuda.cu b/engine/src/glimmer/glimmer_vision_cuda.cu
+index 99537196f..e9ca66e94 100644
+--- a/engine/src/glimmer/glimmer_vision_cuda.cu
++++ b/engine/src/glimmer/glimmer_vision_cuda.cu
+@@ -1529,10 +1529,12 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
+     const size_t ti_elems = static_cast<size_t>(T) * static_cast<size_t>(I);
+     const int q_chunk = std::min(T, 256);
+     SpatialAttention spatial;
+-    if (model.profile == Profile::Spatial || model.profile == Profile::Select12) {
+-        if (!spatial.init(grid_w, grid_h, n_head, head_dim, err)) return false;
++    if (model.profile == Profile::Spatial || model.profile == Profile::Select12 ||
++        model.profile == Profile::Detail) {
++        if (!spatial.init(grid_w, grid_h, n_head, head_dim, model.detail_mask,
++                          model.detail_count, compute_s, err)) return false;
+     }
+-    const int scratch_len = model.profile == Profile::Spatial ? spatial.shape.len :
++    const int scratch_len = (model.profile == Profile::Spatial || model.profile == Profile::Detail) ? spatial.shape.len :
+                             std::max(T, spatial.shape.len);
+
+     DeviceBuf<float> d_x, d_s_chunk;
+diff --git a/engine/src/glimmer/glimmer_vision_document.hpp b/engine/src/glimmer/glimmer_vision_document.hpp
+new file mode 100644
+index 000000000..d2dee0f26
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_vision_document.hpp
+@@ -0,0 +1,98 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace strata::glimmer::vision_detail {
++
++// OCR experiment. Only a complete row/column of the exact corner colour
++// can be shortened. Keep a border on each side and preserve reading order.
++// A low-contrast mark, a ruling, or noise prevents removal of that scanline.
++inline std::vector<int> compact_axis(const std::vector<uint8_t>& ink) {
++    std::vector<int> map;
++    const int size = static_cast<int>(ink.size());
++    for (int i = 0; i < size;) {
++        if (ink[i]) {
++            map.push_back(i++);
++            continue;
++        }
++        int end = i + 1;
++        while (end < size && !ink[end]) ++end;
++        for (int j = i; j < end; ++j) {
++            if (j - i < 32 || end - j <= 32) map.push_back(j);
++        }
++        i = end;
++    }
++    return map;
++}
++
++struct DocumentGrid {
++    std::vector<int> cols, rows;
++
++    // Return false without changing the original output size on fallback.
++    bool compact(const uint8_t* rgb, int width, int height, int& out_w, int& out_h) {
++        if (width > 8192 || height > 8192) return false;
++        std::vector<uint8_t> x(width), y(height);
++        bool nonempty = false;
++        for (int j = 0; j < height; ++j) {
++            for (int i = 0; i < width; ++i) {
++                const auto* p = rgb + 3 * (j * width + i);
++                if (p[0] != rgb[0] || p[1] != rgb[1] || p[2] != rgb[2]) {
++                    x[i] = y[j] = 1;
++                    nonempty = true;
++                }
++            }
++        }
++        if (!nonempty) return false;
++        auto cx = compact_axis(x);
++        auto cy = compact_axis(y);
++        const int nx = std::max(8, (int(cx.size()) + 27) / 28);
++        const int ny = std::max(8, (int(cy.size()) + 27) / 28);
++        if (std::max(nx, ny) > 137 || nx * ny * 28 * 28 >= out_w * out_h) return false;
++        out_w = nx * 28;
++        out_h = ny * 28;
++        // Pad to a merge-aligned grid instead of interpolating glyph strokes.
++        cx.resize(out_w, -1);
++        cy.resize(out_h, -1);
++        cols.swap(cx);
++        rows.swap(cy);
++        return true;
++    }
++};
++
++// Count high-contrast patches in each 8x8 region. These regions are
++// protected even for far-away queries, independently of their mean query.
++struct DetailRegions {
++    std::vector<uint8_t> mask;
++    int count = 0;
++
++    void select(const float* patches, int w, int h) {
++        const int bx = (w + 7) / 8;
++        const int regions = bx * ((h + 7) / 8);
++        std::vector<int> scores(regions);
++        for (int i = 0; i < w * h; ++i) {
++            const float* src = patches + i * 3 * 14 * 14;
++            bool detailed = false;
++            for (int c = 0; c < 3 && !detailed; ++c, src += 196) {
++                auto range = std::minmax_element(src, src + 196);
++                detailed = *range.second - *range.first > 0.5f;
++            }
++            if (detailed) ++scores[(i / w / 8) * bx + (i % w / 8)];
++        }
++        // Reserve up to 64 extra regions; retain a coarse path on smaller images.
++        const int budget = std::min(64, regions / 4);
++        mask.assign(regions, 0);
++        count = 0;
++        while (count < budget) {
++            auto top = std::max_element(scores.begin(), scores.end());
++            if (!*top) break;
++            mask[top - scores.begin()] = 1;
++            *top = 0;
++            ++count;
++        }
++    }
++};
++
++} // namespace strata::glimmer::vision_detail
+diff --git a/engine/src/glimmer/glimmer_vision_profile.hpp b/engine/src/glimmer/glimmer_vision_profile.hpp
+index 36ec9d046..7b6a317f5 100644
+--- a/engine/src/glimmer/glimmer_vision_profile.hpp
++++ b/engine/src/glimmer/glimmer_vision_profile.hpp
+@@ -9,7 +9,7 @@ namespace strata::glimmer::vision_detail {
+
+ // V5 high-resolution profiles are opt-in. Keep the numerical definitions
+ // versioned with the image-cache namespace below.
+-enum class Profile : unsigned { Default, Dense4K, Select12, Spatial };
++enum class Profile : unsigned { Default, Dense4K, Select12, Spatial, Detail, Document };
+
+ inline bool parse_profile(const char* name, Profile& out) {
+     if (!name || !*name || !std::strcmp(name, "default"))
+@@ -20,6 +20,10 @@ inline bool parse_profile(const char* name, Profile& out) {
+         out = Profile::Select12;
+     else if (!std::strcmp(name, "4k-spatial"))
+         out = Profile::Spatial;
++    else if (!std::strcmp(name, "4k-detail"))
++        out = Profile::Detail;
++    else if (!std::strcmp(name, "4k-ocr"))
++        out = Profile::Document;
+     else
+         return false;
+     return true;
+@@ -48,7 +52,7 @@ inline bool high_res_grid(Profile profile, int width, int height, int& out_w, in
+ }
+
+ inline bool spatial_layer(Profile p, int layer) {
+-    if (p == Profile::Spatial) return true;
++    if (p == Profile::Spatial || p == Profile::Detail) return true;
+     // Lowest attention errors on the calibration table, zero-based.
+     constexpr char selected[] = "11100001000100000000000000010001000100000001110100";
+     return p == Profile::Select12 && layer >= 0 && layer < 50 && selected[layer] == '1';
+diff --git a/engine/src/glimmer/glimmer_vision_spatial.cuh b/engine/src/glimmer/glimmer_vision_spatial.cuh
+index 31a49bf1d..7f804c7f1 100644
+--- a/engine/src/glimmer/glimmer_vision_spatial.cuh
++++ b/engine/src/glimmer/glimmer_vision_spatial.cuh
+@@ -38,7 +38,7 @@ __global__ void pool_kv(SpatialShape s, const uint16_t* k, const uint16_t* v, ui
+ // Per head and spatial query tile. Local 4x4 block neighborhood always
+ // comes first. Remaining priority = best cell dot with mean query.
+ // Bitonic sort with a tie break on spatial id. Up to 1024 blocks.
+-__global__ void rank_regions(SpatialShape s, const uint16_t* q, const uint16_t* pk, int* order) {
++__global__ void rank_regions(SpatialShape s, const uint16_t* q, const uint16_t* pk, const uint8_t* detail, int* order) {
+     const int tile = blockIdx.x, hd = blockIdx.y, tid = threadIdx.x;
+     const int warp = tid / 32, lane = tid % 32;
+     __shared__ float mean[96], key[1024];
+@@ -64,7 +64,7 @@ __global__ void rank_regions(SpatialShape s, const uint16_t* q, const uint16_t*
+     for (int b = warp; b < s.nb; b += 8) {
+         int dx = b % s.nbx - (tile % s.nqx) * 2, dy = b / s.nbx - (tile / s.nqx) * 2;
+         float best = -INFINITY;
+-        if (dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2)
++        if ((dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2) || (detail && detail[b]))
+             best = INFINITY;
+         else
+             for (int c = 0; c < nc; c++) {
+@@ -145,11 +145,17 @@ struct SpatialAttention {
+     DeviceBuf<uint16_t> gk, gv;
+     DeviceBuf<float> log_mass;
+     DeviceBuf<int> ranked;
++    DeviceBuf<uint8_t> detail;
+
+-    bool init(int width, int height, int heads, int dim, std::string& err) {
++    bool init(int width, int height, int heads, int dim, const uint8_t* mask, int extra,
++              cudaStream_t stream, std::string& err) {
+         const int bx = (width + 7) / 8, blocks = bx * ((height + 7) / 8);
+         const int tx = (width + 15) / 16, tiles = tx * ((height + 15) / 16);
+-        constexpr int keep = 32;
++        const int keep = 32 + extra;
++        if (extra < 0 || extra > 64 || (extra && !mask)) {
++            err = "invalid detail mask";
++            return false;
++        }
+         const int len = (keep * 64 + (blocks - keep) * 4 + 15) & ~15;
+         shape = {width, height, bx, blocks, tx, tiles, 4, keep, len};
+         if (heads != 16 || dim != 96 || blocks > 1024 || blocks <= keep || shape.patches() < 256 ||
+@@ -157,6 +163,14 @@ struct SpatialAttention {
+             err = "unsupported spatial vision grid";
+             return false;
+         }
++        if (extra) {
++            if (!detail.alloc(blocks, "detail mask", err)) return false;
++            auto status = cudaMemcpyAsync(detail.ptr, mask, blocks, cudaMemcpyHostToDevice, stream);
++            if (status != cudaSuccess) {
++                err = cuda_err_str("detail mask H2D", status);
++                return false;
++            }
++        }
+         return gk.alloc(size_t(heads) * len * dim, "spatial K", err) &&
+                gv.alloc(size_t(heads) * len * dim, "spatial V", err) &&
+                log_mass.alloc(heads * len, "log count", err) &&
+@@ -170,7 +184,7 @@ struct SpatialAttention {
+         const int blocks = shape.nb, tiles = shape.nq, len = shape.len;
+         const float zero = 0.f, one = 1.f;
+         pool_kv<<<dim3(blocks * shape.cells(), n_head), 96, 0, compute_s>>>(shape, d_k_bh, d_v_bh, d_k, d_v);
+-        rank_regions<<<dim3(tiles, n_head), 256, 0, compute_s>>>(shape, d_q_bh, d_k, ranked.ptr);
++        rank_regions<<<dim3(tiles, n_head), 256, 0, compute_s>>>(shape, d_q_bh, d_k, detail.ptr, ranked.ptr);
+         const long long sk = static_cast<long long>(len) * head_dim;
+         const long long sq = 256LL * head_dim, ss = static_cast<long long>(len) * 256;
+         for (int tile = 0; tile < tiles; tile++) {
+diff --git a/engine/src/glimmer/tests/glimmer_vision_probe.cpp b/engine/src/glimmer/tests/glimmer_vision_probe.cpp
+index 784b88920..ecc357829 100644
+--- a/engine/src/glimmer/tests/glimmer_vision_probe.cpp
++++ b/engine/src/glimmer/tests/glimmer_vision_probe.cpp
+@@ -1,5 +1,6 @@
+ // Vision-only tests. No target or drafter weights are loaded.
+ #include "glimmer_vision.hpp"
++#include "glimmer_vision_document.hpp"
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
+@@ -33,10 +34,34 @@ static bool check_profiles() {
+                 return false;
+         }
+     }
++    if (!parse_profile("4k-ocr", p) || spatial_layer(p, 0) || p != Profile::Document) return false;
++    if (!parse_profile("4k-detail", p) || !spatial_layer(p, 49) || p != Profile::Detail) return false;
++    std::vector<uint8_t> pixels(1024 * 1024 * 3, 255);
++    DocumentGrid doc;
++    w = h = 1036;
++    if (doc.compact(pixels.data(), 1024, 1024, w, h)) return false;
++    // Even a one-level difference from the background must survive.
++    pixels[3 * (31 * 1024 + 100)] = 254;
++    pixels[3 * (790 * 1024 + 990) + 2] = 0;
++    if (!doc.compact(pixels.data(), 1024, 1024, w, h) || w != 224 || h != 224) return false;
++    if (std::count(doc.cols.begin(), doc.cols.end(), 100) != 1 ||
++        std::count(doc.cols.begin(), doc.cols.end(), 990) != 1 ||
++        std::count(doc.rows.begin(), doc.rows.end(), 31) != 1 ||
++        std::count(doc.rows.begin(), doc.rows.end(), 790) != 1) return false;
++    for (int i = 0; i < 1024; ++i) pixels[3 * (1024 * i + i)] = 0;
++    DocumentGrid ruled;
++    w = h = 1036;
++    if (ruled.compact(pixels.data(), 1024, 1024, w, h)) return false;
++    DetailRegions details;
++    std::vector<float> patches(16 * 16 * 3 * 196, 0);
++    patches.back() = 1.0f;
++    details.select(patches.data(), 16, 16);
++    if (details.count != 1 || !details.mask.back()) return false;
+     std::set<uint64_t> keys;
+-    for (auto profile : {Profile::Default, Profile::Dense4K, Profile::Spatial, Profile::Select12})
++    for (auto profile : {Profile::Default, Profile::Dense4K, Profile::Spatial, Profile::Select12,
++                         Profile::Document, Profile::Detail})
+         for (bool gpu : {false, true}) keys.insert(image_key(42, profile, gpu));
+-    return keys.size() == 8 && image_key(42, Profile::Default, false) == 42;
++    return keys.size() == 12 && image_key(42, Profile::Default, false) == 42;
+ }
+
+ int main(int argc, char** argv) {

@@ -88,8 +88,9 @@ muse-strata-vram16gb-blackwell/
 ├── vendor/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
+├── docs/vision/         # 4K 視覚処理の設定、比較と再現手順
 ├── patches/
-│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0011)
+│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0015)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Windows 共通起動本体
@@ -116,6 +117,10 @@ muse-strata-vram16gb-blackwell/
 9. **`0009-glimmer-s2-paired-prefill.patch`** — S1 に加えて `GLIMMER_S2_PAIR=1` を設定すると、V5 の連続する2チャンクで変換済み重みを共有します。チャンク長 512 または 1024、`--serve-stdio` の `reuse=false` などのコールド入力と教師強制が対象です。末尾 2,048 トークンにかかるチャンク、進捗通知やキャッシュ再利用を伴う生成は従来経路を使います。既定は無効です。比較用に `0` で同じメモリ配置の S1 単独、`2` で2チャンク処理のみを選べます。
 10. **`0010-glimmer-s4-global-pair-max.patch`** — 起動前に `GLIMMER_S4_GLOBAL=1` を設定すると、SM120 の Global Attention で K/V の二重バッファと FP16 最大値集約を使います。既定は無効です。連続した FP16 展開領域を使い、Q が128行単位で開始位置と KV 区間が64トークン境界にそろう場合に限ります。動的共有メモリ 96 KiB を確保できない場合や端数のある入力は従来経路に戻ります。S3 は不要です。終了時の `[s4]` ログで適用・切り替え回数を確認できます。 境界条件と中間状態を [CUDA 回帰テスト](tests/s4_global.cu) で確認できます。
 11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` で V5 本体 52 層の量子化行列を GPU に一括確保します。個別確保時の端数を削減し、元の重みと KV 形式を保ちます。SM120 単機、単一スロット、512K 超、`nvfp4_v2`、CPU FFN なしが対象です。行列は 256 バイト境界に配置し、独立した領域を必要とする IQ 再パックは対象外にします。既定は無効です。
+12. **[0012-glimmer-spatial-vision.patch](patches/strata/0012-glimmer-spatial-vision.patch)** — V5 の視覚エンコーダで高解像度入力と空間集約を試せます。CPU と CUDA の両方に対応し、既定の解像度と CPU 処理を維持します。[使い方と 4K での測定結果](docs/vision/profiles.md)
+13. **[0013-glimmer-vision-ocr.patch](patches/strata/0013-glimmer-vision-ocr.patch)** — 画像内の余白を詰める `4k-ocr` と、高コントラストの領域を保護する `4k-detail` を追加します。[4K OCR の比較と制約](docs/vision/ocr.md)
+14. **[0014-glimmer-auto-regions.patch](patches/strata/0014-glimmer-auto-regions.patch)** — Glimmer の Chat Completions に画像の自動分割を追加。全区画、最初に該当した区画、指定点を含む区画を選べます。[API と 4K 実画面の検証](docs/vision/regions.md)
+15. **[0015-glimmer-spatial-refine.patch](patches/strata/0015-glimmer-spatial-refine.patch)** — 同じ V5 で区画を選んで読み直すオプション。4K 全参照と空間集約を同じ入力で比較しました。[条件・制約・実測値](docs/vision/README.md)
 
 #### Windows で 1M・チャンク 512 を試す
 
