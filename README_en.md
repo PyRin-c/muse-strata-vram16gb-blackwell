@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0011)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0012)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -116,6 +116,7 @@ muse-strata-vram16gb-blackwell/
 9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
 10. **`0010-glimmer-s4-global-pair-max.patch`** — Set `GLIMMER_S4_GLOBAL=1` before launch to double-buffer K/V and reduce FP16 score maxima in SM120 Global Attention. Disabled by default. Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
 11. **`0011-glimmer-m1-weight-pool.patch`** — Set `GLIMMER_M1_POOL=1` to allocate the quantized matrices of all 52 V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Off by default.
+12. **`0012-glimmer-1m-decode.patch`** — Set `GLIMMER_DECODE_1M=1` to verify DFlash proposals four rows at a time, use optimized FFN and projection kernels, and pipeline Global Attention for V5 at 1M on a single RTX 5080. Off by default. See [requirements, measurements and regression tests](tests/decode_1m/README.md).
 
 #### Try 1M with 512-token chunks on Windows
 

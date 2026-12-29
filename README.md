@@ -89,7 +89,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0011)
+│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0012)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Windows 共通起動本体
@@ -116,6 +116,7 @@ muse-strata-vram16gb-blackwell/
 9. **`0009-glimmer-s2-paired-prefill.patch`** — S1 に加えて `GLIMMER_S2_PAIR=1` を設定すると、V5 の連続する2チャンクで変換済み重みを共有します。チャンク長 512 または 1024、`--serve-stdio` の `reuse=false` などのコールド入力と教師強制が対象です。末尾 2,048 トークンにかかるチャンク、進捗通知やキャッシュ再利用を伴う生成は従来経路を使います。既定は無効です。比較用に `0` で同じメモリ配置の S1 単独、`2` で2チャンク処理のみを選べます。
 10. **`0010-glimmer-s4-global-pair-max.patch`** — 起動前に `GLIMMER_S4_GLOBAL=1` を設定すると、SM120 の Global Attention で K/V の二重バッファと FP16 最大値集約を使います。既定は無効です。連続した FP16 展開領域を使い、Q が128行単位で開始位置と KV 区間が64トークン境界にそろう場合に限ります。動的共有メモリ 96 KiB を確保できない場合や端数のある入力は従来経路に戻ります。S3 は不要です。終了時の `[s4]` ログで適用・切り替え回数を確認できます。 境界条件と中間状態を [CUDA 回帰テスト](tests/s4_global.cu) で確認できます。
 11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` で V5 本体 52 層の量子化行列を GPU に一括確保します。個別確保時の端数を削減し、元の重みと KV 形式を保ちます。SM120 単機、単一スロット、512K 超、`nvfp4_v2`、CPU FFN なしが対象です。行列は 256 バイト境界に配置し、独立した領域を必要とする IQ 再パックは対象外にします。既定は無効です。
+12. **`0012-glimmer-1m-decode.patch`** — `GLIMMER_DECODE_1M=1` で、RTX 5080 単機の V5・1M 向けに DFlash の 4 行分割検証、FFN・投影の最適化、Global Attention のパイプライン処理を有効にします。既定は無効です。[適用条件、実測結果と回帰試験](tests/decode_1m/README.md) を参照してください。
 
 #### Windows で 1M・チャンク 512 を試す
 
