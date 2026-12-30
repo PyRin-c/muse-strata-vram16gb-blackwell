@@ -1,0 +1,2462 @@
+diff --git a/engine/src/glimmer/glimmer_cpu_selector.hpp b/engine/src/glimmer/glimmer_cpu_selector.hpp
+index 68ab7459d..2b7892b1c 100644
+--- a/engine/src/glimmer/glimmer_cpu_selector.hpp
++++ b/engine/src/glimmer/glimmer_cpu_selector.hpp
+@@ -233,6 +233,9 @@ public:
+             anchor_id, rank_, vocab_, cand_cnt);
+     }
+ 
++    const uint16_t* pred_data() const noexcept { return pred_; }
++    const uint16_t* succ_data() const noexcept { return succ_; }
++
+ private:
+     std::vector<uint16_t> owned_pred_;
+     std::vector<uint16_t> owned_succ_;
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index c49deb68f..8504ffb6e 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -33,6 +33,7 @@
+ #include "glimmer_prefill70.cuh"
+ #include "glimmer_protocol.hpp"
+ #include "glimmer_runtime_flags.hpp"
++#include "glimmer_pastree.hpp"
+ #include "glimmer_suffix.hpp"
+ #include "glimmer_tc16.cuh"
+ #include "glimmer_tiled_sm86.cuh"
+@@ -1185,6 +1186,14 @@ struct DeviceWorkspace {
+     std::vector<VmmBuffer> vmm_k;
+     std::vector<VmmBuffer> vmm_v;
+ 
++    // PASTree-16 Shadow KV & device tree plan (allocated when draft enabled && !paged_batch_active)
++    std::vector<void*> shadow_k;
++    std::vector<void*> shadow_v;
++    TreeKvLayerDesc* d_tree_kv_layers = nullptr;
++    int n_tree_kv_layers = 0;
++    PastreePlan* d_tree_plan = nullptr;
++    size_t shadow_kv_bytes = 0;
++
+     // Paged batching KV pools (single GPU, when paged_batch_active)
+     std::vector<void*> batch_swa_k;      // [n_layers] non-null for SWA layers: [parallel_slots * batch_swa_cap]
+     std::vector<void*> batch_swa_v;
+@@ -1476,6 +1485,7 @@ struct GlimmerEngine::Impl {
+     bool use_nvfp4_prefill = true;
+     bool use_suffix = true;
+     bool use_ze_spec = false;
++    bool use_pastree = false;
+     int draft_offer_k = 15;
+     int tc16_bm_mode = 0;
+     bool prof_ops = false;
+@@ -1518,6 +1528,9 @@ struct GlimmerEngine::Impl {
+     PinnedBuf<float> h_df_gate;
+     PinnedBuf<int32_t> h_df_ids_sel;
+     PinnedBuf<float> h_df_cand_q_sel;
++    PinnedBuf<PastreePlan> h_tree_plan;
++    CudaEventGuard ev_tree_h2d[2];
++    bool tree_h2d_busy[2] = {false, false};
+ 
+     // Profiling state
+     struct OpStat { double ms = 0.0; uint64_t calls = 0; double bytes = 0.0; };
+@@ -1613,9 +1626,15 @@ struct GlimmerEngine::Impl {
+     uint8_t graph_raw_no_taps_state[kGraphWidthCount] = {};
+     cudaGraphExec_t graph_raw_taps[kGraphWidthCount] = {};
+     uint8_t graph_raw_taps_state[kGraphWidthCount] = {};
++    cudaGraphExec_t graph_tree_greedy_taps = nullptr;
++    uint8_t graph_tree_greedy_taps_state = 0;
++    cudaGraphExec_t graph_tree_raw_taps = nullptr;
++    uint8_t graph_tree_raw_taps_state = 0;
+     cudaGraphExec_t graph_draft = nullptr;
+     cudaGraph_t graph_draft_raw = nullptr;
+     uint8_t graph_draft_state = 0;
++    cudaGraphExec_t graph_draft_tree = nullptr;
++    uint8_t graph_draft_tree_state = 0;
+     cudaGraph_t graph_tap_ingest16_raw = nullptr;
+     cudaGraphExec_t graph_tap_ingest16 = nullptr;
+     uint8_t graph_tap_ingest16_state = 0;
+@@ -2382,6 +2401,13 @@ struct GlimmerEngine::Impl {
+             kv_splits_t16 = std::clamp(flags.kv_splits_t16, 1, DeviceWorkspace::kMaxKvSplits);
+         }
+         use_ze_spec = flags.ze_spec();
++        if (opts.draft_tree_set) {
++            use_pastree = (opts.draft_tree == DraftTreeMode::Pastree);
++        } else if (flags.draft_tree_override >= 0) {
++            use_pastree = (flags.draft_tree_override != 0);
++        } else {
++            use_pastree = (opts.draft_tree == DraftTreeMode::Pastree);
++        }
+         tc16_bm_mode = flags.tc16_bm_mode;
+ 
+         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
+@@ -3316,6 +3342,62 @@ struct GlimmerEngine::Impl {
+                         w.cache_v8[l] = w.alloc<int8_t>(total_v_bytes);
+                     }
+                 }
++                if (model.df_cfg.enabled) {
++                    w.shadow_k.assign(static_cast<size_t>(cfg.n_layers), nullptr);
++                    w.shadow_v.assign(static_cast<size_t>(cfg.n_layers), nullptr);
++                    size_t pool_bytes = 0;
++                    int dev_layers = 0;
++                    for (int l = 0; l < cfg.n_layers; ++l) {
++                        if (model.layers[l].device != d) continue;
++                        const bool is_full = (cfg.sw_pattern[l] == 0);
++                        const size_t rb_k = is_full ? global_k_row_bytes : swa_row_bytes;
++                        const size_t rb_v = is_full ? global_v_row_bytes : swa_row_bytes;
++                        const size_t sk_b = ((static_cast<size_t>(kMaxDraft) * rb_k) + 255u) & ~size_t(255u);
++                        const size_t sv_b = ((static_cast<size_t>(kMaxDraft) * rb_v) + 255u) & ~size_t(255u);
++                        pool_bytes += sk_b + sv_b;
++                        ++dev_layers;
++                    }
++                    if (pool_bytes > 0 && dev_layers > 0) {
++                        uint8_t* sh_pool = w.alloc<uint8_t>(pool_bytes);
++                        GLIMMER_CUDA_CHECK(cudaMemset(sh_pool, 0, pool_bytes));
++                        w.shadow_kv_bytes = pool_bytes;
++                        std::vector<TreeKvLayerDesc> descs;
++                        descs.reserve(static_cast<size_t>(dev_layers));
++                        size_t cur_off = 0;
++                        for (int l = 0; l < cfg.n_layers; ++l) {
++                            if (model.layers[l].device != d) continue;
++                            const bool is_full = (cfg.sw_pattern[l] == 0);
++                            const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
++                            const size_t rb_k = is_full ? global_k_row_bytes : swa_row_bytes;
++                            const size_t rb_v = is_full ? global_v_row_bytes : swa_row_bytes;
++                            const size_t sk_b = ((static_cast<size_t>(kMaxDraft) * rb_k) + 255u) & ~size_t(255u);
++                            const size_t sv_b = ((static_cast<size_t>(kMaxDraft) * rb_v) + 255u) & ~size_t(255u);
++                            w.shadow_k[l] = sh_pool + cur_off;
++                            cur_off += sk_b;
++                            w.shadow_v[l] = sh_pool + cur_off;
++                            cur_off += sv_b;
++                            TreeKvLayerDesc desc{};
++                            desc.main_k = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l])
++                                                                : static_cast<void*>(w.cache_k8[l]);
++                            desc.main_v = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l])
++                                                                : static_cast<void*>(w.cache_v8[l]);
++                            desc.shadow_k = w.shadow_k[l];
++                            desc.shadow_v = w.shadow_v[l];
++                            desc.k_rb = static_cast<uint32_t>(rb_k);
++                            desc.v_rb = static_cast<uint32_t>(rb_v);
++                            desc.ring_cap = is_full ? 0 : target_swa_ring_cap;
++                            desc.pad = 0;
++                            descs.push_back(desc);
++                        }
++                        w.n_tree_kv_layers = static_cast<int>(descs.size());
++                        w.d_tree_kv_layers = w.alloc<TreeKvLayerDesc>(descs.size());
++                        GLIMMER_CUDA_CHECK(cudaMemcpy(
++                            w.d_tree_kv_layers, descs.data(),
++                            descs.size() * sizeof(TreeKvLayerDesc), cudaMemcpyHostToDevice));
++                        w.d_tree_plan = w.alloc<PastreePlan>(1);
++                        GLIMMER_CUDA_CHECK(cudaMemset(w.d_tree_plan, 0, sizeof(PastreePlan)));
++                    }
++                }
+                 if (elastic) {
+                     bool dev_has_vmm = false;
+                     int min_cap_tok = max_ctx;
+@@ -3383,6 +3465,10 @@ struct GlimmerEngine::Impl {
+         }
+         if (model.df_cfg.enabled) {
+             h_df_anchor.alloc(1);
++            h_tree_plan.alloc(2);
++            for (int d = 0; d < model.num_gpus; ++d) {
++                ev_tree_h2d[d].create(d, cudaEventDisableTiming);
++            }
+             const int32_t mask_tok = model.df_cfg.mask_id;
+             model.dequant_embeddings_to_f32(&mask_tok, 1, h_emb.get(), false);
+             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+@@ -3447,6 +3533,7 @@ struct GlimmerEngine::Impl {
+         rt_info.total_cpu_ffn_groups = total_cpu_ffn_groups;
+         rt_info.dflash_loaded = model.df_cfg.enabled;
+         rt_info.host_selector_active = model.df_cfg.enabled && model.selector_on_host;
++        rt_info.pastree_active = pastree_ready();
+         rt_info.suffix_enabled = use_suffix;
+         rt_info.fp8_prefill_active = use_fp8_prefill;
+         rt_info.paged_batch_active = paged_batch_active;
+@@ -3468,6 +3555,19 @@ struct GlimmerEngine::Impl {
+                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
+                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
+                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
++        if (use_pastree) {
++            if (rt_info.pastree_active) {
++                const size_t sh_tot = ws[0].shadow_kv_bytes + (model.num_gpus > 1 ? ws[1].shadow_kv_bytes : 0u);
++                std::fprintf(stderr,
++                             "[pastree] active: width=%d shadow_kv=%.2f MiB selector=%s\n",
++                             kMaxDraft,
++                             static_cast<double>(sh_tot) / (1024.0 * 1024.0),
++                             rt_info.host_selector_active ? "host-ondemand-240" : "gpu-ondemand-240");
++            } else {
++                std::fprintf(stderr,
++                             "[pastree] inactive: falling back to chain (requires DFlash-2 W=16, solo non-CPU-FFN, SM80+ Split-K TC)\n");
++            }
++        }
+ 
+         // 11b. Initialize persistent SSD KV cache index (C1 solo mode).
+         compute_disk_fingerprints();
+@@ -3486,7 +3586,7 @@ struct GlimmerEngine::Impl {
+         }
+         // 12. Pre-build CUDA Conditional Graph Speculative Loop once at load() so the first request
+         //     gets zero capture/instantiation overhead inside decode_s.
+-        if (condloop::available() && model.df_cfg.enabled && !has_cpu_ffn &&
++        if (condloop::available() && !use_pastree && model.df_cfg.enabled && !has_cpu_ffn &&
+             !model.selector_on_host && can_gpu_embed() && model.num_gpus == 1 &&
+             !paged_batch_active && !prof_ops && !prof_rounds &&
+             std::min(draft_offer_k + 1, model.df_cfg.block_size) == condloop::kBlockSize &&
+@@ -3588,6 +3688,8 @@ struct GlimmerEngine::Impl {
+             if (graph_raw_no_taps[i])    { cudaGraphExecDestroy(graph_raw_no_taps[i]);    graph_raw_no_taps[i] = nullptr; }
+             if (graph_raw_taps[i])       { cudaGraphExecDestroy(graph_raw_taps[i]);       graph_raw_taps[i] = nullptr; }
+         }
++        if (graph_tree_greedy_taps) { cudaGraphExecDestroy(graph_tree_greedy_taps); graph_tree_greedy_taps = nullptr; }
++        if (graph_tree_raw_taps)    { cudaGraphExecDestroy(graph_tree_raw_taps);    graph_tree_raw_taps = nullptr; }
+         for (int i = 0; i < kBatchBucketCount; ++i) {
+             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
+             if (graph_batch_raw[i])    { cudaGraphExecDestroy(graph_batch_raw[i]);    graph_batch_raw[i] = nullptr; }
+@@ -3597,6 +3699,13 @@ struct GlimmerEngine::Impl {
+             cudaGraphExecDestroy(graph_draft);
+             graph_draft = nullptr;
+         }
++        if (graph_draft_tree) {
++            cudaSetDevice(model.draft_device);
++            cudaGraphExecDestroy(graph_draft_tree);
++            graph_draft_tree = nullptr;
++        }
++        h_tree_plan.reset();
++        for (int d = 0; d < 2; ++d) ev_tree_h2d[d].reset();
+         h_df_anchor.reset();
+         if (d_pen_rows || d_pen_ids || d_pen_cnts || d_pen_rep || d_pen_freq || d_pen_pres) {
+             cudaSetDevice(model.num_gpus - 1);
+@@ -3881,6 +3990,10 @@ struct GlimmerEngine::Impl {
+             graph_raw_no_taps_state[i] = 0;
+             graph_raw_taps_state[i] = 0;
+         }
++        if (graph_tree_greedy_taps) { cudaGraphExecDestroy(graph_tree_greedy_taps); graph_tree_greedy_taps = nullptr; }
++        if (graph_tree_raw_taps)    { cudaGraphExecDestroy(graph_tree_raw_taps);    graph_tree_raw_taps = nullptr; }
++        graph_tree_greedy_taps_state = 0;
++        graph_tree_raw_taps_state = 0;
+         for (int i = 0; i < kBatchBucketCount; ++i) {
+             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
+             if (graph_batch_raw[i])    { cudaGraphExecDestroy(graph_batch_raw[i]);    graph_batch_raw[i] = nullptr; }
+@@ -5882,19 +5995,50 @@ struct GlimmerEngine::Impl {
+         }
+     }
+ 
++    bool pastree_ready() const noexcept {
++        if (!use_pastree || !model.df_cfg.enabled || paged_batch_active || has_cpu_ffn) return false;
++        const auto& cfg = model.cfg;
++        if (cfg.n_head != 32 || cfg.n_kv != 2 || cfg.head_dim != 128 || !use_kv_split) return false;
++        if (std::min(draft_offer_k + 1, model.df_cfg.block_size) != kMaxDraft) return false;
++        for (int d = 0; d < model.num_gpus; ++d) {
++            const auto& w = ws[d];
++            if (!w.kv_part_o || !w.d_tree_plan || !w.d_tree_kv_layers || w.n_tree_kv_layers <= 0) return false;
++            if (static_cast<int>(w.shadow_k.size()) != cfg.n_layers ||
++                static_cast<int>(w.shadow_v.size()) != cfg.n_layers) return false;
++            if (!fatc::available(w.sm_major, w.sm_minor)) return false;
++            if (!fatc::supports_kv_fmt(static_cast<int>(swa_kv_fmt)) ||
++                !fatc::supports_kv_fmt(static_cast<int>(global_kv_fmt))) return false;
++        }
++        return true;
++    }
++
++    void wait_tree_h2d(int d) {
++        if (d >= 0 && d < 2 && tree_h2d_busy[d]) {
++            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_tree_h2d[d].get()));
++            tree_h2d_busy[d] = false;
++        }
++    }
++
+     void run_solo_attention(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
+                             int T, bool use_rope, int sw_win, int kv_cap,
+-                            KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale) {
++                            KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale,
++                            bool tree_mode = false) {
+         const auto& cfg = model.cfg;
+         void* ck_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
+         void* cv_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
+-
+-        // 1. QK-norm + RoPE + KV write.
++        const bool is_tree = tree_mode && w.d_tree_plan != nullptr &&
++                             l < static_cast<int>(w.shadow_k.size()) && w.shadow_k[l] != nullptr &&
++                             l < static_cast<int>(w.shadow_v.size()) && w.shadow_v[l] != nullptr;
++        void* write_k_ptr = is_tree ? w.shadow_k[l] : ck_ptr;
++        void* write_v_ptr = is_tree ? w.shadow_v[l] : cv_ptr;
++        const int8_t* d_tree_depth = is_tree ? &w.d_tree_plan->depth[0] : nullptr;
++
++        // 1. QK-norm + RoPE + KV write (writes into Shadow KV when `is_tree` is active).
+         if (kv_stacked) {
+             kernels::launch_qk_norm_rope_kv_stacked(
+                 lfmt, w.q, w.k, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                ck_ptr, cv_ptr, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+-                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, w.stream);
++                write_k_ptr, write_v_ptr, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
++                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, w.stream, true, d_tree_depth);
+         } else {
+             const dim3 g(static_cast<unsigned>(cfg.n_head + cfg.n_kv), static_cast<unsigned>(T));
+             const unsigned blk = static_cast<unsigned>(cfg.head_dim / 2);
+@@ -5902,45 +6046,52 @@ struct GlimmerEngine::Impl {
+                 case KvMode::Q8_0:
+                     kernels::k_qk_norm_rope_kv8<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        w.cache_k8[l], w.cache_v8[l], w.d_pos,
+-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<int8_t*>(write_k_ptr), static_cast<int8_t*>(write_v_ptr), w.d_pos,
++                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::Q5_0:
+                     kernels::k_qk_norm_rope_kvq<true><<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<uint8_t*>(write_k_ptr), static_cast<uint8_t*>(write_v_ptr),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::Q4_0:
+                     kernels::k_qk_norm_rope_kvq<false><<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<uint8_t*>(write_k_ptr), static_cast<uint8_t*>(write_v_ptr),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::Q4_1:
+                     kernels::k_qk_norm_rope_kv_q4_1<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<uint8_t*>(write_k_ptr), static_cast<uint8_t*>(write_v_ptr),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::NvFp4:
+                     kernels::k_qk_norm_rope_kv_nvfp4<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<uint8_t*>(write_k_ptr), static_cast<uint8_t*>(write_v_ptr),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::NvFp4V2:
+                     kernels::k_qk_norm_rope_kv_nvfp4_v2<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        reinterpret_cast<uint8_t*>(w.cache_k8[l]), reinterpret_cast<uint8_t*>(w.cache_v8[l]),
+-                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<uint8_t*>(write_k_ptr), static_cast<uint8_t*>(write_v_ptr),
++                        w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+                 case KvMode::Fp16:
+                 default:
+                     kernels::k_qk_norm_rope_kv<<<g, blk, 0, w.stream>>>(
+                         w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+-                        w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
+-                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap);
++                        static_cast<__half*>(write_k_ptr), static_cast<__half*>(write_v_ptr), w.d_pos, max_ctx,
++                        cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, kv_cap,
++                        true, d_tree_depth);
+                     break;
+             }
+         }
+@@ -6034,7 +6185,12 @@ struct GlimmerEngine::Impl {
+                     static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr,
+                     w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos,
+                     T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+-                    sw_win, kv_cap, true, attn_scale, splits, w.sm_major, w.stream)) {
++                    sw_win, kv_cap, true, attn_scale, splits, w.sm_major, w.stream, 0,
++                    is_tree ? w.shadow_k[l] : nullptr,
++                    is_tree ? w.shadow_v[l] : nullptr,
++                    is_tree ? &w.d_tree_plan->depth[0] : nullptr,
++                    is_tree ? &w.d_tree_plan->anc_mask[0] : nullptr,
++                    is_tree ? &w.d_tree_plan->count : nullptr)) {
+                 if (splits > 64) {
+                     fatc::launch_gqa_split_reduce_wide(
+                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+@@ -6565,7 +6721,7 @@ struct GlimmerEngine::Impl {
+     }
+ 
+ 
+-    void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
++    void forward_target_body(int T, LogitMode logit_mode, bool capture_taps, bool tree_mode = false) {
+         const auto& cfg = model.cfg;
+         const int H = cfg.n_embd;
+         const int q_dim = cfg.n_head * cfg.head_dim;
+@@ -6905,7 +7061,7 @@ struct GlimmerEngine::Impl {
+ 
+             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
+             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
+-            run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
++            run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale, tree_mode);
+ 
+             const bool fuse_q8_epi = flags.fuse_q8_epi;
+             const bool can_fuse_wo_nvfp4 = fuse_q8_epi && ((q_dim & 31) == 0) &&
+@@ -7143,6 +7299,84 @@ struct GlimmerEngine::Impl {
+         run_target();
+     }
+ 
++    void forward_target_tree(const PastreePlan& plan, int T, int pos0, LogitMode logit_mode) {
++        cur_pos0 = pos0;
++        const int H = model.cfg.n_embd;
++        const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && T <= std::max(kMaxChunk, kMaxSoloVerify);
++
++        for (int d = 0; d < model.num_gpus; ++d) {
++            wait_tree_h2d(d);
++            h_tree_plan.get()[d] = plan;
++            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                ws[d].d_tree_plan, &h_tree_plan.get()[d], sizeof(PastreePlan),
++                cudaMemcpyHostToDevice, ws[d].stream));
++            GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tree_h2d[d].get(), ws[d].stream));
++            tree_h2d_busy[d] = true;
++        }
++
++        if (gpu_emb) {
++            wait_h_tok();
++            std::memcpy(h_tok_ids.get(), plan.ids, static_cast<size_t>(T) * sizeof(int32_t));
++            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++            kernels::k_set_int<<<1, 1, 0, ws[0].stream>>>(ws[0].d_pos, pos0);
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].d_tok_ids, h_tok_ids.get(),
++                                               static_cast<size_t>(T) * sizeof(int32_t),
++                                               cudaMemcpyHostToDevice, ws[0].stream));
++            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_tok_h2d.get(), ws[0].stream));
++            h_tok_busy = true;
++        } else {
++            wait_h_emb();
++            model.dequant_embeddings_to_f32(plan.ids, T, h_emb.get());
++            for (int d = 0; d < model.num_gpus; ++d) {
++                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++                kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
++            }
++            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, h_emb.get(),
++                                               static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
++                                               cudaMemcpyHostToDevice, ws[0].stream));
++            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_emb_h2d.get(), ws[0].stream));
++            h_emb_busy = true;
++            h_emb_busy_dev = 0;
++        }
++
++        auto run_tree_target = [&]() {
++            if (gpu_emb) {
++                gather_embed_gpu(ws[0], ws[0].d_tok_ids, ws[0].res, T, /*rms_norm=*/true);
++            }
++            forward_target_body(T, logit_mode, /*capture_taps=*/true, /*tree_mode=*/true);
++        };
++
++        if (!prof_ops_active && !has_cpu_ffn && model.num_gpus == 1 && T == kMaxDraft) {
++            const bool warm_lt = true;
++            if (logit_mode == LogitMode::AllGreedyArgmax) {
++                if (run_or_capture_graph(0, ws[0].stream, graph_tree_greedy_taps,
++                                         graph_tree_greedy_taps_state, run_tree_target, nullptr, warm_lt)) {
++                    return;
++                }
++            } else if (logit_mode == LogitMode::AllRaw) {
++                if (run_or_capture_graph(0, ws[0].stream, graph_tree_raw_taps,
++                                         graph_tree_raw_taps_state, run_tree_target, nullptr, warm_lt)) {
++                    return;
++                }
++            }
++        }
++        run_tree_target();
++    }
++
++    void commit_target_tree_kv(int pos0, int commit_n, const TreePath16& path) {
++        if (commit_n <= 0) return;
++        for (int d = 0; d < model.num_gpus; ++d) {
++            auto& w = ws[d];
++            if (!w.d_tree_kv_layers || w.n_tree_kv_layers <= 0) continue;
++            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
++            kernels::launch_commit_tree_kv(
++                w.d_tree_kv_layers, pos0, path, w.n_tree_kv_layers, commit_n, w.stream);
++        }
++        note_target_kv_write(pos0, commit_n);
++    }
++
+     void ensure_kv_mapped(int needed_tokens) {
+         if (!elastic || paged_batch_active || needed_tokens <= kv_mapped_tokens) return;
+         const auto& cfg = model.cfg;
+@@ -7340,6 +7574,61 @@ struct GlimmerEngine::Impl {
+             opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
+     }
+ 
++    void apply_penalties_gpu_tree(int n_rows, const std::vector<int32_t>& hist,
++                                  const PastreePlan& plan, const SampleOptions& opts) {
++        if (!opts.penalties_active() || n_rows <= 0) return;
++        validate_penalties(opts);
++        const int vocab = model.cfg.vocab_size;
++        const int last_n = opts.penalty_last_n;
++        const int tree_cnt = std::clamp(static_cast<int>(plan.count), 1, std::min(n_rows, kMaxPastreeCells));
++
++        h_pen_rows.clear();
++        h_pen_ids.clear();
++        h_pen_cnts.clear();
++        std::unordered_map<int32_t, int32_t> counts;
++        int32_t anc_ids[kMaxPastreeCells];
++
++        for (int r = 0; r < n_rows; ++r) {
++            counts.clear();
++            int n_anc = 0;
++            if (r > 0 && r < tree_cnt) {
++                const uint32_t mask = plan.anc_mask[r];
++                for (int a = 1; a <= r; ++a) {
++                    if (((mask >> static_cast<uint32_t>(a)) & 1u) != 0u) {
++                        anc_ids[n_anc++] = plan.ids[a];
++                    }
++                }
++            }
++            const size_t total_len = hist.size() + static_cast<size_t>(n_anc);
++            const size_t win_start = (last_n < 0 || static_cast<size_t>(last_n) >= total_len)
++                                         ? 0u
++                                         : (total_len - static_cast<size_t>(last_n));
++            for (size_t idx = win_start; idx < total_len; ++idx) {
++                const int32_t id = (idx < hist.size()) ? hist[idx] : anc_ids[idx - hist.size()];
++                if (id >= 0 && id < vocab) ++counts[id];
++            }
++            for (const auto& kv : counts) {
++                h_pen_rows.push_back(r);
++                h_pen_ids.push_back(kv.first);
++                h_pen_cnts.push_back(kv.second);
++            }
++        }
++        const size_t n_entries = h_pen_ids.size();
++        if (n_entries == 0) return;
++        const int td = model.num_gpus - 1;
++        auto& w = ws[td];
++        ensure_pen_buf(td, n_entries);
++        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
++        const size_t bytes = n_entries * sizeof(int32_t);
++        const int n_entries_i = static_cast<int>(n_entries);
++        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_rows, h_pen_rows.data(), bytes, cudaMemcpyHostToDevice, w.stream));
++        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_ids, h_pen_ids.data(), bytes, cudaMemcpyHostToDevice, w.stream));
++        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_pen_cnts, h_pen_cnts.data(), bytes, cudaMemcpyHostToDevice, w.stream));
++        kernels::k_apply_penalties_sparse<<<(n_entries_i + 255) / 256, 256, 0, w.stream>>>(
++            w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries_i,
++            opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
++    }
++
+     void ensure_pen_row_params(int td, int n_rows) {
+         if (n_rows <= pen_param_cap && d_pen_rep && d_pen_freq && d_pen_pres) return;
+         const int new_cap = std::max({16, n_rows, pen_param_cap * 2});
+@@ -7552,14 +7841,32 @@ struct GlimmerEngine::Impl {
+         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
+     }
+ 
++    std::vector<int32_t> verify_tokens_ze_tree(int count, const SampleOptions& opts,
++                                               uint64_t ze_seed, uint64_t abs_pos0) {
++        const int td = model.num_gpus - 1;
++        auto& w = ws[td];
++        const int vocab = model.cfg.vocab_size;
++        GLIMMER_CUDA_CHECK(cudaSetDevice(td));
++        const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
++        const int8_t* d_depth = w.d_tree_plan ? &w.d_tree_plan->depth[0] : nullptr;
++        kernels::k_verify_exp_race<<<static_cast<unsigned>(count), 256, 0, w.stream>>>(
++            w.logits, nullptr, w.argmax_ids, nullptr,
++            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos0, d_depth);
++        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_out_ids.get(), w.argmax_ids,
++                                           static_cast<size_t>(count) * sizeof(int32_t),
++                                           cudaMemcpyDeviceToHost, w.stream));
++        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
++        return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
++    }
++
+     // ---- DFlash-2 Tap Ingest & Proposal (with Fused Conv+Norm+Q8_1, Epilogue TopK16, & Host Selector) ----
+ 
+-    void ingest_draft_taps_body(int T) {
++    void ingest_draft_taps_body(int T, const float* taps_override = nullptr) {
+         const auto& dc = model.df_cfg;
+         auto& w = ws[model.draft_device];
+         const int dcap = draft_kv_ring_cap;
+ 
+-        project(w, model.df_fc, w.taps, w.df_ctx, T, false);
++        project(w, model.df_fc, taps_override ? taps_override : w.taps, w.df_ctx, T, false);
+         kernels::launch_rmsnorm(
+             w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx, T, dc.n_embd, dc.rms_eps, w.stream);
+ 
+@@ -7575,13 +7882,34 @@ struct GlimmerEngine::Impl {
+         }
+     }
+ 
+-    void ingest_draft_taps(int T, int df_pos0) {
++    void ingest_draft_taps(int T, int df_pos0, const float* taps_override = nullptr) {
+         if (!model.df_cfg.enabled || T <= 0) return;
+         auto& w = ws[model.draft_device];
+         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+         kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos0);
+         note_draft_kv_write(df_pos0, T);
+-        ingest_draft_taps_body(T);
++        ingest_draft_taps_body(T, taps_override);
++    }
++
++    void ingest_draft_taps_tree(int commit_n, int df_pos0, const TreePath16& path) {
++        if (!model.df_cfg.enabled || commit_n <= 0) return;
++        bool contiguous = true;
++        for (int i = 0; i < commit_n; ++i) {
++            if (static_cast<int>(path.idx[i]) != i) {
++                contiguous = false;
++                break;
++            }
++        }
++        if (contiguous || kMaxChunk < kMaxDraft + commit_n) {
++            ingest_draft_taps(commit_n, df_pos0);
++            return;
++        }
++        auto& w = ws[model.draft_device];
++        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
++        const int row_floats = 5 * model.df_cfg.n_embd;
++        float* gathered = w.taps + static_cast<size_t>(kMaxDraft) * static_cast<size_t>(row_floats);
++        kernels::launch_gather_tree_taps(w.taps, gathered, path, commit_n, row_floats, w.stream);
++        ingest_draft_taps(commit_n, df_pos0, gathered);
+     }
+ 
+     void ingest_draft_taps_16_graph(int df_pos0) {
+@@ -7656,7 +7984,8 @@ struct GlimmerEngine::Impl {
+         forward_target_body(kMaxDraft, LogitMode::AllGreedyArgmax, /*capture_taps=*/true);
+     }
+ 
+-    void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph) {
++    void draft_propose_body_gpu(DeviceWorkspace& w, bool gpu_anchor_emb, bool gpu_sel_in_graph,
++                                bool gpu_tree_sel = false, int tree_n_gpu = kMaxDraft) {
+         const auto& dc = model.df_cfg;
+         const auto& cfg = model.cfg;
+         const int M = dc.block_size; // 16
+@@ -7932,11 +8261,19 @@ struct GlimmerEngine::Impl {
+         }
+         project(w, model.df_sel_hidden, w.df_norm, w.df_gate, 15, false);
+         if (gpu_sel_in_graph) {
+-            kernels::launch_dflash_selector_chain15(
+-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
+-                reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
+-                w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
+-                dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream);
++            if (gpu_tree_sel && w.d_tree_plan != nullptr) {
++                kernels::launch_dflash_selector_pastree(
++                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
++                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
++                    w.df_cands, w.df_gate, w.d_tree_plan, w.df_ids, w.df_anchor,
++                    dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, tree_n_gpu, w.stream);
++            } else {
++                kernels::launch_dflash_selector_chain15(
++                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_pred.d_ptr),
++                    reinterpret_cast<const __nv_bfloat16*>(model.df_sel_succ.d_ptr),
++                    w.df_cands, w.df_gate, w.df_ids, w.df_cand_q, w.df_anchor,
++                    dc.selector_rank, cfg.vocab_size, w.df_cand_cnt, w.stream);
++            }
+         }
+     }
+ 
+@@ -8040,6 +8377,84 @@ struct GlimmerEngine::Impl {
+         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + M);
+     }
+ 
++    void draft_propose_pastree(int32_t anchor_id, int df_pos, int tree_n, PastreePlan& out_plan) {
++        const auto& dc = model.df_cfg;
++        const int M = dc.block_size; // 16
++        const int H = dc.n_embd;
++        auto& w = ws[model.draft_device];
++        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
++
++        const bool gpu_anchor_emb = can_gpu_embed() && model.num_gpus == 1;
++        const bool gpu_sel_in_graph = !model.selector_on_host;
++        if (gpu_anchor_emb) {
++            h_df_anchor.get()[0] = anchor_id;
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
++                                               cudaMemcpyHostToDevice, w.stream));
++        } else {
++            wait_h_emb();
++            model.dequant_embeddings_to_f32(&anchor_id, 1, h_emb.get(), false);
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_x, h_emb.get(),
++                                               static_cast<size_t>(H) * sizeof(float),
++                                               cudaMemcpyHostToDevice, w.stream));
++            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
++            h_emb_busy = true;
++            h_emb_busy_dev = model.draft_device;
++            if (gpu_sel_in_graph) {
++                h_df_anchor.get()[0] = anchor_id;
++                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_anchor, h_df_anchor.get(), sizeof(int32_t),
++                                                   cudaMemcpyHostToDevice, w.stream));
++            }
++        }
++
++        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.d_pos, df_pos);
++        kernels::k_set_int<<<1, 1, 0, w.stream>>>(w.df_d_kv_len, df_pos + M);
++        note_draft_kv_write(df_pos, M);
++
++        if (model.selector_on_host && host_selector.ready()) {
++            auto draft_body = [&]() {
++                draft_propose_body_gpu(w, gpu_anchor_emb, /*gpu_sel_in_graph=*/false);
++            };
++            if (!run_or_capture_graph(model.draft_device, w.stream, graph_draft, graph_draft_state,
++                                      draft_body, nullptr, /*warmup_first=*/true)) {
++                draft_body();
++            }
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                h_df_cands.get(), w.df_cands, 15u * 16u * sizeof(kernels::DraftCand),
++                cudaMemcpyDeviceToHost, w.stream));
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                h_df_cand_cnt.get(), w.df_cand_cnt, 15u * sizeof(uint8_t),
++                cudaMemcpyDeviceToHost, w.stream));
++            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++                h_df_gate.get(), w.df_gate, 15u * static_cast<size_t>(dc.selector_rank) * sizeof(float),
++                cudaMemcpyDeviceToHost, w.stream));
++            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
++
++            cpu_dflash_selector_pastree(
++                host_selector.pred_data(), host_selector.succ_data(),
++                h_df_cands.get(), h_df_gate.get(),
++                &out_plan, anchor_id, host_selector.rank(), host_selector.vocab(),
++                h_df_cand_cnt.get(), tree_n);
++            return;
++        }
++
++        // GPU-resident on-demand PASTree selector (`--host-selector 0`).
++        wait_tree_h2d(model.draft_device);
++        auto draft_tree_body = [&]() {
++            draft_propose_body_gpu(w, gpu_anchor_emb, /*gpu_sel_in_graph=*/true,
++                                   /*gpu_tree_sel=*/true, tree_n);
++        };
++        if (tree_n != kMaxDraft ||
++            !run_or_capture_graph(model.draft_device, w.stream, graph_draft_tree, graph_draft_tree_state,
++                                  draft_tree_body, nullptr, /*warmup_first=*/true)) {
++            draft_tree_body();
++        }
++        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
++            &h_tree_plan.get()[model.draft_device], w.d_tree_plan, sizeof(PastreePlan),
++            cudaMemcpyDeviceToHost, w.stream));
++        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
++        out_plan = h_tree_plan.get()[model.draft_device];
++    }
++
+     // ---- Paged Multi-Request Continuous Batching (C1..C64) Helpers ----
+ 
+     void exec_cow_copies(const std::vector<KvCowCopy>& copies) {
+@@ -9592,7 +10007,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+ 
+     // Overlap CPU Suffix Automaton construction with GPU prefill so 128K-1M prompts incur zero
+     // synchronous SAM-build stall after t_dec_start.
+-    const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
++    const bool pastree_on = use_dflash && impl_->pastree_ready();
++    const bool use_exp_race = impl_->use_ze_spec || pastree_on;
++    const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || use_exp_race);
+     const std::vector<int32_t>& suf_seed =
+         (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
+             ? *penalty_prompt_override
+@@ -9713,7 +10130,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+         tok = prefill_argmax_ready ? prefill_argmax_tok : impl_->read_argmax_one();
+     } else {
+         if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
+-        if (impl_->use_ze_spec && opts.temperature > 0.0f) {
++        if (use_exp_race && opts.temperature > 0.0f) {
+             const int td = impl_->model.num_gpus - 1;
+             auto& w = impl_->ws[td];
+             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+@@ -9806,7 +10223,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+             next_tok = impl_->read_argmax_one();
+         } else {
+             if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
+-            if (impl_->use_ze_spec && opts.temperature > 0.0f) {
++            if (use_exp_race && opts.temperature > 0.0f) {
+                 const int td = impl_->model.num_gpus - 1;
+                 auto& w = impl_->ws[td];
+                 GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+@@ -9837,6 +10254,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+     if (use_dflash) {
+         const int df_verify_w = std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size);
+         const bool can_cond_loop =
++            !pastree_on &&
+             condloop::available() && greedy_fast && !impl_->has_cpu_ffn &&
+             !impl_->model.selector_on_host && impl_->can_gpu_embed() && impl_->model.num_gpus == 1 &&
+             !impl_->paged_batch_active && df_verify_w == condloop::kBlockSize &&
+@@ -10018,6 +10436,78 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                     }
+                 }
+             }
++            if (!from_suffix && pastree_on) {
++                PastreePlan tree_plan{};
++                impl_->draft_propose_pastree(tok, pos, df_verify_w, tree_plan);
++                const int W = df_verify_w;
++                const double t1 = prof ? now_sec() : 0.0;
++
++                impl_->ensure_kv_mapped(pos + W);
++                impl_->forward_target_tree(tree_plan, W, pos,
++                                           greedy_fast ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw);
++
++                std::vector<int32_t> verified;
++                if (greedy_fast) {
++                    verified = impl_->read_argmax_ids(W);
++                } else {
++                    if (pen_on) impl_->apply_penalties_gpu_tree(W, pen_hist, tree_plan, opts);
++                    if (opts.temperature <= 0.0f) {
++                        verified = impl_->verify_tokens_greedy(W);
++                    } else {
++                        verified = impl_->verify_tokens_ze_tree(W, opts, ze_seed, static_cast<uint64_t>(pos));
++                    }
++                }
++
++                const int prev_gen = static_cast<int>(generated.size());
++                const int rem_budget = std::max(1, max_tokens - prev_gen);
++                TreePath16 tree_path{};
++                int32_t committed_toks[16] = {};
++                bool hit_eos = false;
++                const int commit_n = accept_pastree_host(
++                    tree_plan, verified.data(), W, rem_budget, cfg.eos_id, cfg.eot_id,
++                    tree_path, committed_toks, hit_eos);
++                const int accepted = std::max(0, commit_n - 1);
++
++                impl_->commit_target_tree_kv(pos, commit_n, tree_path);
++                const double t2 = prof ? now_sec() : 0.0;
++                impl_->ingest_draft_taps_tree(commit_n, pos, tree_path);
++                if (prof) {
++                    cudaSetDevice(impl_->model.draft_device);
++                    cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream);
++                    const double t3 = now_sec();
++                    prof_draft_s += (t1 - t0);
++                    prof_target_s += (t2 - t1);
++                    prof_taps_s += (t3 - t2);
++                }
++                pos += commit_n;
++
++                const int offer_cap = std::min(W - 1, std::max(0, max_tokens - prev_gen));
++                int retained_accepted = 0;
++                std::vector<int32_t> step_tokens;
++                step_tokens.reserve(static_cast<size_t>(commit_n));
++                for (int i = 0; i < commit_n; ++i) {
++                    const int32_t t = committed_toks[i];
++                    if (static_cast<int>(generated.size()) < max_tokens) {
++                        generated.push_back(t);
++                        step_tokens.push_back(t);
++                        if (i < accepted) ++retained_accepted;
++                        if (pen_on) pen_hist.push_back(t);
++                    }
++                    tok = t;
++                }
++                stats.drafts_offered += offer_cap;
++                stats.drafts_accepted += retained_accepted;
++                ++stats.tree_rounds;
++                if (suffix_active && !step_tokens.empty()) {
++                    impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), -1);
++                    impl_->suffix.tick_dflash_round();
++                    ++suffix_miss_streak;
++                }
++                ++stats.rounds;
++                if (on_delta && !step_tokens.empty() && !on_delta(step_tokens)) break;
++                if (hit_eos) break;
++                continue;
++            }
+             if (!from_suffix) {
+                 draft_ids = impl_->draft_propose(tok, pos);
+                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
+@@ -10046,7 +10536,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+                     while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
+                         ++accepted;
+                     }
+-                } else if (impl_->use_ze_spec) {
++                } else if (use_exp_race) {
+                     verified = impl_->verify_tokens_ze(W, draft_ids.data(), opts, ze_seed, static_cast<uint64_t>(pos), accepted);
+                 } else {
+                     verified = impl_->verify_tokens_leviathan(W, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
+@@ -10262,8 +10752,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
+ 
+     if (prof && stats.rounds > 1) {
+         const int r = stats.rounds - 1;
+-        std::fprintf(stderr, "[PROFILE] rounds=%d avg_draft=%.2fms avg_target=%.2fms avg_taps=%.2fms\n",
+-                     r, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
++        std::fprintf(stderr, "[PROFILE] rounds=%d tree_rounds=%d avg_draft=%.2fms avg_target=%.2fms avg_taps=%.2fms\n",
++                     r, stats.tree_rounds, prof_draft_s * 1000.0 / r, prof_target_s * 1000.0 / r, prof_taps_s * 1000.0 / r);
+         if (suffix_active) {
+             const int df_off = std::max(0, stats.drafts_offered - stats.suffix_offered);
+             const int df_acc = std::max(0, stats.drafts_accepted - stats.suffix_accepted);
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index 502cb3cc4..4865acd77 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -36,6 +36,7 @@ struct RunStats {
+     int suffix_rounds = 0;
+     int suffix_offered = 0;
+     int suffix_accepted = 0;
++    int tree_rounds = 0;
+     double setup_s = 0.0;
+     double pp_s = 0.0;
+     double decode_s = 0.0;
+@@ -60,6 +61,11 @@ enum class VisionDeviceMode {
+     Gpu = 2
+ };
+ 
++enum class DraftTreeMode {
++    Chain = 0,
++    Pastree = 1 // Training-free pair-scored tree speculation (PASTree-16)
++};
++
+ struct GlimmerEngineOptions {
+     std::string target_gguf;
+     std::string draft_gguf;
+@@ -75,6 +81,8 @@ struct GlimmerEngineOptions {
+     int cpu_ffn_groups = -1;                // -1 = auto from planner (0 on >=12-16G, 16..36 on 8-10G), 0..78 explicit
+     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
+     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
++    DraftTreeMode draft_tree = DraftTreeMode::Pastree; // Default: PASTree-16 (auto-falls back to Chain when unsupported)
++    bool draft_tree_set = false;            // true when explicitly overridden by CLI (--draft-tree)
+     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
+     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
+     bool fast_exp2 = false;
+@@ -115,6 +123,7 @@ struct EngineRuntimeInfo {
+     int total_cpu_ffn_groups = 0;
+     bool dflash_loaded = false;
+     bool host_selector_active = false;
++    bool pastree_active = false;
+     bool suffix_enabled = false;
+     bool fp8_prefill_active = false;
+     bool paged_batch_active = false;
+diff --git a/engine/src/glimmer/glimmer_flash_attn_tc.cuh b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+index 4a983bb5e..5c394fd41 100644
+--- a/engine/src/glimmer/glimmer_flash_attn_tc.cuh
++++ b/engine/src/glimmer/glimmer_flash_attn_tc.cuh
+@@ -1489,7 +1489,12 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+     float* __restrict__ part_l,
+     const int* __restrict__ d_pos,
+     int T, int n_head, int n_kv, int sw_win, int kv_cap,
+-    bool causal, float scale, int num_splits, int split_stride) {
++    bool causal, float scale, int num_splits, int split_stride,
++    const void* __restrict__ shadow_k = nullptr,
++    const void* __restrict__ shadow_v = nullptr,
++    const int8_t* __restrict__ d_tree_depth = nullptr,
++    const uint32_t* __restrict__ d_tree_anc_mask = nullptr,
++    const int32_t* __restrict__ d_tree_count = nullptr) {
+ #if GLIMMER_FATC_SM80
+     __shared__ SplitTcSmem sm;
+ 
+@@ -1508,8 +1513,13 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+     const int c = lane & 3;
+     const int kv_mask = sw_pow2_mask(kv_cap);
+ 
+-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+-    const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
++    const bool is_tree = (shadow_k != nullptr && shadow_v != nullptr &&
++                          d_tree_depth != nullptr && d_tree_anc_mask != nullptr);
++    const bool do_shadow = is_tree && (sp == num_splits - 1);
++
++    const int row0_depth = is_tree ? static_cast<int>(d_tree_depth[row0]) : row0;
++    const int min_end_p = causal ? (pos0 + row0_depth + 1) : pos0;
++    const int max_end_p = is_tree ? pos0 : (causal ? (pos0 + row0 + tile_r) : pos0);
+     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
+     const int n_pos_tile = max(0, max_end_p - min_p0);
+     const int chunk_sz = (n_pos_tile + num_splits - 1) / num_splits;
+@@ -1523,7 +1533,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+     const size_t idxA = (static_cast<size_t>(row) * n_head + hA) * sp_stride + sp;
+     const size_t idxB = (static_cast<size_t>(row) * n_head + hB) * sp_stride + sp;
+ 
+-    if (sp_start >= sp_end) {
++    if (sp_start >= sp_end && !do_shadow) {
+         if (compute && c == 0) {
+             part_m[idxA] = neg_inf_f32();
+             part_l[idxA] = 0.0f;
+@@ -1551,8 +1561,10 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+         }
+     }
+ 
+-    const int end_p_r = causal ? (pos0 + row + 1) : pos0;
+-    const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
++    const int row_depth = (is_tree && compute) ? static_cast<int>(d_tree_depth[row]) : row;
++    const int logical_end_r = causal ? (pos0 + row_depth + 1) : pos0;
++    const int end_p_r = is_tree ? pos0 : logical_end_r;
++    const int p0_r = (sw_win > 0 && logical_end_r > sw_win) ? (logical_end_r - sw_win) : 0;
+ 
+     float mrA = -1e30f, mrB = -1e30f;
+     float lrA = 0.0f, lrB = 0.0f;
+@@ -1561,8 +1573,10 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+     for (int n = 0; n < 16; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f; }
+ 
+     int buf = 0;
+-    split_load_kv_tile<KV_FMT>(sm.k[0], sm.v[0], cache_k, cache_v,
+-                               n_kv, kvh, min_p0, sp_start, sp_end, kv_cap, kv_mask, tid);
++    if (sp_start < sp_end) {
++        split_load_kv_tile<KV_FMT>(sm.k[0], sm.v[0], cache_k, cache_v,
++                                   n_kv, kvh, min_p0, sp_start, sp_end, kv_cap, kv_mask, tid);
++    }
+ 
+     for (int tile = sp_start; tile < sp_end; tile += kSplitTile) {
+         if constexpr (KV_FMT == kKvFp16) cp_wait0();
+@@ -1684,6 +1698,101 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+         buf = nxt;
+     }
+ 
++    if (do_shadow) {
++        if (sp_start < sp_end) __syncthreads();
++        const int shadow_n = min(T, kSplitTile);
++        split_load_kv_tile<KV_FMT>(sm.k[buf], sm.v[buf], shadow_k, shadow_v,
++                                   n_kv, kvh, 0, 0, shadow_n, 0, 0, tid);
++        if constexpr (KV_FMT == kKvFp16) cp_wait0();
++        __syncthreads();
++
++        if (compute) {
++            float sc[4][4];
++#pragma unroll
++            for (int n = 0; n < 4; ++n) { sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f; }
++#pragma unroll
++            for (int d = 0; d < 8; ++d) {
++#pragma unroll
++                for (int np = 0; np < 2; ++np) {
++                    uint32_t b[4];
++                    ldsm_x4(b, &sm.k[buf][8 * (2 * np + (lane >> 4)) + (lane & 7)][d * 16 + ((lane >> 3) & 1) * 8]);
++                    mma_f16_f32_m16n8k16(sc[2 * np + 0], qf[d], b[0], b[1]);
++                    mma_f16_f32_m16n8k16(sc[2 * np + 1], qf[d], b[2], b[3]);
++                }
++            }
++
++            const uint32_t q_mask = d_tree_anc_mask[row];
++            const int tree_cnt = d_tree_count ? *d_tree_count : shadow_n;
++            float mxA = -1e30f, mxB = -1e30f;
++#pragma unroll
++            for (int n = 0; n < 4; ++n) {
++#pragma unroll
++                for (int e = 0; e < 2; ++e) {
++                    const int j = 8 * n + 2 * c + e;
++                    bool ok = (j < shadow_n) && (((q_mask >> j) & 1u) != 0u);
++                    if (ok && sw_win > 0 && j < tree_cnt) {
++                        ok = (row_depth - static_cast<int>(d_tree_depth[j])) < sw_win;
++                    }
++                    const float a = ok ? sc[n][e] : -1e30f;
++                    const float b = ok ? sc[n][2 + e] : -1e30f;
++                    sc[n][e] = a;
++                    sc[n][2 + e] = b;
++                    mxA = fmaxf(mxA, a);
++                    mxB = fmaxf(mxB, b);
++                }
++            }
++            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1));
++            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
++            mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 1));
++            mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
++
++            const float mnA = fmaxf(mrA, mxA);
++            const float mnB = fmaxf(mrB, mxB);
++            const float corA = (mrA > -1e29f && mnA > -1e29f) ? exp2f(mrA - mnA) : 0.0f;
++            const float corB = (mrB > -1e29f && mnB > -1e29f) ? exp2f(mrB - mnB) : 0.0f;
++            mrA = mnA;
++            mrB = mnB;
++
++            float suA = 0.0f, suB = 0.0f;
++#pragma unroll
++            for (int n = 0; n < 4; ++n) {
++#pragma unroll
++                for (int e = 0; e < 2; ++e) {
++                    const float pa = (sc[n][e] > -1e29f) ? exp2f(sc[n][e] - mnA) : 0.0f;
++                    const float pb = (sc[n][2 + e] > -1e29f) ? exp2f(sc[n][2 + e] - mnB) : 0.0f;
++                    sc[n][e] = pa;
++                    sc[n][2 + e] = pb;
++                    suA += pa;
++                    suB += pb;
++                }
++            }
++            lrA = lrA * corA + suA;
++            lrB = lrB * corB + suB;
++
++#pragma unroll
++            for (int n = 0; n < 16; ++n) {
++                acc[n][0] *= corA; acc[n][1] *= corA;
++                acc[n][2] *= corB; acc[n][3] *= corB;
++            }
++
++#pragma unroll
++            for (int kk = 0; kk < 2; ++kk) {
++                uint32_t a[4];
++                a[0] = pack_h2_sat(sc[2 * kk][0] * kPScale, sc[2 * kk][1] * kPScale);
++                a[1] = pack_h2_sat(sc[2 * kk][2] * kPScale, sc[2 * kk][3] * kPScale);
++                a[2] = pack_h2_sat(sc[2 * kk + 1][0] * kPScale, sc[2 * kk + 1][1] * kPScale);
++                a[3] = pack_h2_sat(sc[2 * kk + 1][2] * kPScale, sc[2 * kk + 1][3] * kPScale);
++#pragma unroll
++                for (int np = 0; np < 8; ++np) {
++                    uint32_t b[4];
++                    ldsm_x4_t(b, &sm.v[buf][16 * kk + (lane & 15)][np * 16 + (lane >> 4) * 8]);
++                    mma_f16_f32_m16n8k16(acc[2 * np + 0], a, b[0], b[1]);
++                    mma_f16_f32_m16n8k16(acc[2 * np + 1], a, b[2], b[3]);
++                }
++            }
++        }
++    }
++
+     if (compute) {
+         lrA += __shfl_xor_sync(0xffffffffu, lrA, 1);
+         lrA += __shfl_xor_sync(0xffffffffu, lrA, 2);
+@@ -1709,6 +1818,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
+     (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
+     (void)d_pos; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
+     (void)causal; (void)scale; (void)num_splits; (void)split_stride;
++    (void)shadow_k; (void)shadow_v; (void)d_tree_depth; (void)d_tree_anc_mask; (void)d_tree_count;
+ #endif
+ }
+ 
+@@ -2636,7 +2746,12 @@ inline bool launch_gqa16_splitk_tc(
+     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+     int sw_win, int kv_cap, bool causal, float scale,
+     int num_splits, int sm_major, cudaStream_t stream,
+-    int split_stride = 0) {
++    int split_stride = 0,
++    const void* shadow_k = nullptr,
++    const void* shadow_v = nullptr,
++    const int8_t* d_tree_depth = nullptr,
++    const uint32_t* d_tree_anc_mask = nullptr,
++    const int32_t* d_tree_count = nullptr) {
+     if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
+     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 16) return false;
+     if (num_splits <= 0 || num_splits > 96 || !supports_kv_fmt(kv_fmt)) return false;
+@@ -2644,12 +2759,19 @@ inline bool launch_gqa16_splitk_tc(
+     if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u) return false;
+     if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+     if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
++    if (shadow_k || shadow_v) {
++        if (!shadow_k || !shadow_v || !d_tree_depth || !d_tree_anc_mask || T > detail::kSplitTile) return false;
++        if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(shadow_k) | reinterpret_cast<uintptr_t>(shadow_v)) & 15u) != 0u) return false;
++        if (kv_fmt == kKvQ8_0 && ((reinterpret_cast<uintptr_t>(shadow_k) | reinterpret_cast<uintptr_t>(shadow_v)) & 15u) != 0u) return false;
++        if ((kv_fmt == kKvQ4_1 || kv_fmt == kKvNvFp4 || kv_fmt == kKvNvFp4V2) && ((reinterpret_cast<uintptr_t>(shadow_k) | reinterpret_cast<uintptr_t>(shadow_v)) & 3u) != 0u) return false;
++    }
+ 
+     const int eff_stride = (split_stride > 0) ? split_stride : num_splits;
+ 
+ #define GLIMMER_FATC_SPLIT16_LAUNCH(FMT, RT) \
+     detail::k_gqa16_splitk_tc<FMT, RT><<<dim3(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + (RT) - 1) / (RT)), static_cast<unsigned>(num_splits)), 128, 0, stream>>>( \
+-        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride)
++        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride, \
++        shadow_k, shadow_v, d_tree_depth, d_tree_anc_mask, d_tree_count)
+ 
+     if (T == 1) {
+         switch (kv_fmt) {
+diff --git a/engine/src/glimmer/glimmer_kernels.cuh b/engine/src/glimmer/glimmer_kernels.cuh
+index d6785900b..09226bd28 100644
+--- a/engine/src/glimmer/glimmer_kernels.cuh
++++ b/engine/src/glimmer/glimmer_kernels.cuh
+@@ -630,7 +630,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
+                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
+                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
+                                   float eps, float rope_base, bool use_rope, int sw_win,
+-                                  bool interleaved_rope = true) {
++                                  bool interleaved_rope = true,
++                                  const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = blockIdx.x;
+     const int row = blockIdx.y;
+@@ -640,6 +641,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : static_cast<int>(row);
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -670,7 +672,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0;
+@@ -682,8 +684,8 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
+         qr[i0] = x0;
+         qr[i1] = x1;
+     } else {
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? static_cast<int>(row) : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         const size_t dst_off = (static_cast<size_t>(slot) * n_kv + kv_h) * head_dim;
+         cache_k[dst_off + i0] = __float2half_rn(x0);
+         cache_k[dst_off + i1] = __float2half_rn(x1);
+@@ -1018,7 +1020,8 @@ __global__ void k_qk_norm_rope_kv8(
+     int8_t* __restrict__ cache_k8, int8_t* __restrict__ cache_v8,
+     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool use_rope, int sw_win,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = blockIdx.x;
+     const int row = blockIdx.y;
+@@ -1028,6 +1031,7 @@ __global__ void k_qk_norm_rope_kv8(
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : static_cast<int>(row);
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -1058,7 +1062,7 @@ __global__ void k_qk_norm_rope_kv8(
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0;
+@@ -1081,8 +1085,8 @@ __global__ void k_qk_norm_rope_kv8(
+         s_vbuf[i1] = vr[i1];
+         __syncthreads();
+ 
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? static_cast<int>(row) : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         const int nv = n_kv * head_dim;
+         const int stride = kv8_stride(n_kv, head_dim);
+         int8_t* kcell = cache_k8 + static_cast<size_t>(slot) * stride;
+@@ -2456,7 +2460,8 @@ __global__ void k_qk_norm_rope_kvq(
+     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
+     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool use_rope, int sw_win,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = blockIdx.x;
+     const int row = blockIdx.y;
+@@ -2466,6 +2471,7 @@ __global__ void k_qk_norm_rope_kvq(
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : static_cast<int>(row);
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -2494,7 +2500,7 @@ __global__ void k_qk_norm_rope_kvq(
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0; x1 = rx1;
+@@ -2511,8 +2517,8 @@ __global__ void k_qk_norm_rope_kvq(
+         s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+         __syncthreads();
+ 
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? static_cast<int>(row) : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         constexpr int BLK_BYTES = IS_Q5 ? 22 : 18;
+         const int stride = kvq_stride(n_kv, head_dim, IS_Q5);
+         const int b_base = kv_h * (head_dim >> 5);
+@@ -3062,7 +3068,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
+     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
+     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool use_rope, int sw_win,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = static_cast<int>(blockIdx.x);
+     const int row = static_cast<int>(blockIdx.y);
+@@ -3072,6 +3079,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : row;
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -3101,7 +3109,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0; x1 = rx1;
+@@ -3118,8 +3126,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_q4_1(
+         s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+         __syncthreads();
+ 
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? row : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         const int stride = kv_q4_1_stride(n_kv, head_dim);
+         const int b_base = kv_h * (head_dim >> 5);
+         uint8_t* kcell = cache_k + static_cast<size_t>(slot) * stride;
+@@ -3168,7 +3176,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
+     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
+     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool use_rope, int sw_win,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = static_cast<int>(blockIdx.x);
+     const int row = static_cast<int>(blockIdx.y);
+@@ -3178,6 +3187,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : row;
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -3207,7 +3217,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0; x1 = rx1;
+@@ -3224,8 +3234,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4(
+         s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+         __syncthreads();
+ 
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? row : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         const int stride = kv_nvfp4_stride(n_kv, head_dim);
+         const int b_base = kv_h * (head_dim >> 4);
+         uint8_t* kcell = cache_k + static_cast<size_t>(slot) * stride;
+@@ -3269,7 +3279,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4_v2(
+     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
+     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool use_rope, int sw_win,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int pos0 = *d_pos;
+     const int h = static_cast<int>(blockIdx.x);
+     const int row = static_cast<int>(blockIdx.y);
+@@ -3279,6 +3290,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4_v2(
+     const int half_d = head_dim >> 1;
+     const int i0 = interleaved_rope ? (2 * tid) : tid;
+     const int i1 = interleaved_rope ? (2 * tid + 1) : (tid + half_d);
++    const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : row;
+ 
+     float x0, x1;
+     if (is_q) {
+@@ -3308,7 +3320,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4_v2(
+     if (use_rope) {
+         const float freq = rope_inv_freq(tid, head_dim, rope_base);
+         float sn, cs;
+-        rope_sincos(pos0 + row, freq, sn, cs);
++        rope_sincos(pos0 + rel_pos, freq, sn, cs);
+         const float rx0 = x0 * cs - x1 * sn;
+         const float rx1 = x0 * sn + x1 * cs;
+         x0 = rx0; x1 = rx1;
+@@ -3325,8 +3337,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_nvfp4_v2(
+         s_vbuf[i0] = vr[i0]; s_vbuf[i1] = vr[i1];
+         __syncthreads();
+ 
+-        const int abs_pos = pos0 + row;
+-        const int slot = sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
++        const int abs_pos = pos0 + rel_pos;
++        const int slot = d_tree_depth ? row : sw_slot_fast(abs_pos, sw_win, sw_pow2_mask(sw_win));
+         const int k_stride = kv_nvfp4_stride(n_kv, head_dim);
+         const int v_stride = kv_v2_stride(n_kv, head_dim);
+         const int b_base = kv_h * (head_dim >> 4);
+@@ -5819,8 +5831,11 @@ __global__ void k_verify_exp_race(
+     int32_t* __restrict__ out_ids,          // [count]
+     int32_t* __restrict__ out_accept,       // [count] or nullptr
+     int vocab, float inv_temp, int top_k, float top_p, float min_p,
+-    uint64_t seed, uint64_t pos0) {
++    uint64_t seed, uint64_t pos0,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
++    const uint64_t row_rel_pos = static_cast<uint64_t>(
++        d_tree_depth ? max(0, static_cast<int>(d_tree_depth[row])) : row);
+     const float* lr = logits + static_cast<size_t>(row) * vocab;
+     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
+     __shared__ float s_buf[8];
+@@ -5881,7 +5896,7 @@ __global__ void k_verify_exp_race(
+             }
+             return;
+         }
+-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
++        const uint64_t abs_pos = pos0 + row_rel_pos;
+         const double inv_td = static_cast<double>(inv_temp);
+         int bval = 0;
+         double best_sc = -INFINITY;
+@@ -6099,7 +6114,7 @@ __global__ void k_verify_exp_race(
+         }
+     }
+ 
+-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
++    const uint64_t abs_pos = pos0 + row_rel_pos;
+     const double inv_td = static_cast<double>(inv_temp);
+     int bval = 0;
+     double best_sc = -INFINITY;
+@@ -7196,7 +7211,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
+     int page_size,
+     int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool is_local, int ring_cap,
+-    bool interleaved_rope = true) {
++    bool interleaved_rope = true,
++    const int8_t* __restrict__ d_tree_depth = nullptr) {
+     const int h = static_cast<int>(blockIdx.x);
+     const int row = static_cast<int>(blockIdx.y);
+     const int tid = static_cast<int>(threadIdx.x);
+@@ -7210,7 +7226,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
+         abs_pos = d_slot_pos[row];
+         if (slot_id < 0 || abs_pos < 0) return;
+     } else {
+-        abs_pos = (*d_pos) + row;
++        const int rel_pos = d_tree_depth ? static_cast<int>(d_tree_depth[row]) : row;
++        abs_pos = (*d_pos) + rel_pos;
+     }
+ 
+     const int half_d = head_dim >> 1;
+@@ -7275,7 +7292,9 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
+             phys_slot = static_cast<size_t>(phys_page) * static_cast<size_t>(page_size) + static_cast<size_t>(page_off);
+         }
+     } else {
+-        phys_slot = static_cast<size_t>(sw_slot_fast(abs_pos, ring_cap, sw_pow2_mask(ring_cap)));
++        phys_slot = d_tree_depth
++            ? static_cast<size_t>(row)
++            : static_cast<size_t>(sw_slot_fast(abs_pos, ring_cap, sw_pow2_mask(ring_cap)));
+     }
+ 
+     const float* vr = kv_stacked + static_cast<size_t>(row) * kv_row_stride +
+@@ -7475,44 +7494,45 @@ inline void launch_qk_norm_rope_kv_stacked(
+     void* cache_k, void* cache_v,
+     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+     float eps, float rope_base, bool is_local, int ring_cap,
+-    cudaStream_t stream, bool interleaved_rope = true) {
++    cudaStream_t stream, bool interleaved_rope = true,
++    const int8_t* d_tree_depth = nullptr) {
+     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
+     const unsigned blk = static_cast<unsigned>(head_dim >> 1);
+     switch (fmt) {
+         case KvCacheFmt::Fp16:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::Q8_0:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::Q5_0:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q5_0, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::Q4_0:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_0, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::Q4_1:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_1, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::NvFp4:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+         case KvCacheFmt::NvFp4V2:
+             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4V2, false><<<grid, blk, 0, stream>>>(
+                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
+-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
++                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_tree_depth);
+             break;
+     }
+ }
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index bd0e060fb..dab5553b1 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1427,7 +1427,17 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
+         RunStats stats;
+         std::vector<int32_t> gen_ids;
+         if (gen_n > 0) {
+-            gen_ids = engine.generate(prompt_ids, gen_n, greedy, /*reuse_prefix=*/false, stats);
++            SampleOptions job_opts = greedy;
++            if (get_json_num(line, "temperature", dv)) job_opts.temperature = static_cast<float>(dv);
++            if (get_json_num(line, "top_k", dv)) job_opts.top_k = static_cast<int>(dv);
++            if (get_json_num(line, "top_p", dv)) job_opts.top_p = static_cast<float>(dv);
++            if (get_json_num(line, "min_p", dv)) job_opts.min_p = static_cast<float>(dv);
++            if (get_json_num(line, "seed", dv)) job_opts.seed = static_cast<uint64_t>(dv);
++            if (get_json_num(line, "penalty_repeat", dv)) job_opts.penalty_repeat = static_cast<float>(dv);
++            if (get_json_num(line, "penalty_freq", dv)) job_opts.penalty_freq = static_cast<float>(dv);
++            if (get_json_num(line, "penalty_present", dv)) job_opts.penalty_present = static_cast<float>(dv);
++            if (get_json_num(line, "penalty_last_n", dv)) job_opts.penalty_last_n = static_cast<int>(dv);
++            gen_ids = engine.generate(prompt_ids, gen_n, job_opts, /*reuse_prefix=*/false, stats);
+         }
+         const double pp_tok_s = (stats.pp_s > 0.0) ? (static_cast<double>(stats.prompt_tokens) / stats.pp_s) : 0.0;
+         const double decode_tok_s = (stats.tok_s > 0.0)
+@@ -1452,6 +1462,7 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
+            << ",\"suffix_rounds\":" << stats.suffix_rounds
+            << ",\"suffix_accepted\":" << stats.suffix_accepted
+            << ",\"suffix_offered\":" << stats.suffix_offered
++           << ",\"tree_rounds\":" << stats.tree_rounds
+            << "}\n";
+ 
+         const auto gen_path = std::filesystem::path(out_dir) / (id + ".gen.json");
+@@ -1599,7 +1610,7 @@ void print_usage() {
+               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
+               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
+               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+-              << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
++              << "                 [--draft-k 4|7|8|15] [--draft-tree pastree|chain] [--prefill-fp8 auto|0|1]\n"
+               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
+               << "                 [--kv-spill-dir DIR] [--disk-cache-dir DIR]\n"
+               << "                 [--disk-cache-max-mib N] [--disk-cache-min-tokens N]\n"
+@@ -1746,6 +1757,21 @@ int main(int argc, char** argv) {
+                     return 2;
+                 }
+                 opts.draft_offer_k = dk;
++            } else if (a == "--draft-tree" && i + 1 < argc) {
++                std::string v = argv[++i];
++                for (char& ch : v) {
++                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
++                }
++                if (v == "pastree") {
++                    opts.draft_tree = DraftTreeMode::Pastree;
++                    opts.draft_tree_set = true;
++                } else if (v == "chain") {
++                    opts.draft_tree = DraftTreeMode::Chain;
++                    opts.draft_tree_set = true;
++                } else {
++                    std::cerr << "Invalid --draft-tree value: " << v << " (expected chain or pastree)\n";
++                    return 2;
++                }
+             } else if (a == "--prefill-fp8" && i + 1 < argc) {
+                 const std::string v = argv[++i];
+                 if (!parse_tri_mode(v, opts.prefill_fp8)) {
+diff --git a/engine/src/glimmer/glimmer_pastree.hpp b/engine/src/glimmer/glimmer_pastree.hpp
+new file mode 100644
+index 000000000..002b1f277
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_pastree.hpp
+@@ -0,0 +1,898 @@
++#pragma once
++// engine/src/glimmer/glimmer_pastree.hpp
++// Training-free pair-scored tree speculation (PASTree-16) for Muse-Glimmer 1.5 + DFlash-2.
++//
++// Algorithm reference: PASTree-16 pair-scored best-first tree construction and
++// depth-major canonicalization adapted from MIT-licensed Tundra / Strata work
++// (Copyright (c) 2026 Niko1221 and the Strata contributors;
++//  Copyright (c) 2026 Alexey Fateev (alesha-pro), MIT License).
++//
++// Key optimization for Host-RAM selector (`--host-selector 1`):
++//   Best-first expansion of an N-node tree (N <= 16) visits at most N - 1 <= 15
++//   interior parent nodes. Evaluating bilinear rank-256 pair scores on demand
++//   only for expanded parents computes at most 15 * 16 = 240 dot products
++//   (identical to linear `select_chain15`, vs. 15 * 16 * 16 = 3,840 for the full
++//   pair lattice) while producing a 100% bit-identical tree plan.
++
++#include "glimmer_cpu_selector.hpp"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++
++#if defined(__CUDACC__)
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#endif
++
++namespace strata::glimmer {
++
++constexpr int kMaxPastreeCells = 32;
++constexpr int kDefaultPastreeWidth = 16;
++
++struct alignas(16) PastreePlan {
++    int32_t count;                          // active tree node count in [1..kMaxPastreeCells]
++    int32_t ids[kMaxPastreeCells];          // node token IDs; ids[0] == anchor_id
++    int8_t  parent[kMaxPastreeCells];       // parent node index in [0..count-1], parent[0] == -1
++    int8_t  depth[kMaxPastreeCells];        // depth from root in [0..15], depth[0] == 0
++    uint8_t pad[28];                        // pad to 16-byte boundary
++    uint32_t anc_mask[kMaxPastreeCells];    // bit j set iff node j is an ancestor of or equal to node u
++};
++static_assert(sizeof(PastreePlan) == 352, "PastreePlan must be 16-byte aligned (352 bytes)");
++
++struct alignas(16) TreePath16 {
++    int8_t idx[16];
++};
++static_assert(sizeof(TreePath16) == 16, "TreePath16 must be 16 bytes");
++
++struct alignas(16) TreeKvLayerDesc {
++    void* main_k;
++    void* main_v;
++    const void* shadow_k;
++    const void* shadow_v;
++    uint32_t k_rb;
++    uint32_t v_rb;
++    int32_t ring_cap;
++    int32_t pad;
++};
++static_assert(sizeof(TreeKvLayerDesc) == 48, "TreeKvLayerDesc layout check");
++
++// Numerically stable row-wise log_softmax over 16 candidate scores.
++// Invalid slots (`!valid[j]`) are excluded from the partition function and receive -inf
++// so out-of-range or missing candidates are never expanded. When all 16 slots are valid,
++// matches Tundra's `log_softmax_lattice` semantics (+inf uniform split, finite log-softmax,
++// -inf mapped to -1e30f).
++inline void pastree_row_log_softmax16_host(
++    const float (&scores)[16],
++    const bool (&valid)[16],
++    float (&logp)[16]) noexcept {
++    const float neg_inf = -std::numeric_limits<float>::infinity();
++    int valid_cnt = 0;
++    int pos_inf_cnt = 0;
++    int fin_cnt = 0;
++    float mx = neg_inf;
++    for (int j = 0; j < 16; ++j) {
++        if (!valid[j]) continue;
++        ++valid_cnt;
++        const float raw = scores[j];
++        if (std::isinf(raw) && raw > 0.0f) {
++            ++pos_inf_cnt;
++        } else if (std::isfinite(raw)) {
++            ++fin_cnt;
++            if (raw > mx) mx = raw;
++        }
++    }
++    if (valid_cnt == 0) {
++        for (int j = 0; j < 16; ++j) logp[j] = neg_inf;
++        return;
++    }
++    if (pos_inf_cnt > 0) {
++        const float lp_inf = -std::log(static_cast<float>(pos_inf_cnt));
++        for (int j = 0; j < 16; ++j) {
++            if (!valid[j]) logp[j] = neg_inf;
++            else logp[j] = (std::isinf(scores[j]) && scores[j] > 0.0f) ? lp_inf : -1e30f;
++        }
++        return;
++    }
++    if (fin_cnt == 0) {
++        const float lp_u = -std::log(static_cast<float>(valid_cnt));
++        for (int j = 0; j < 16; ++j) {
++            logp[j] = valid[j] ? lp_u : neg_inf;
++        }
++        return;
++    }
++    float sum = 0.0f;
++    for (int j = 0; j < 16; ++j) {
++        if (valid[j] && std::isfinite(scores[j])) {
++            sum += std::exp(scores[j] - mx);
++        }
++    }
++    const float lsum = std::log(sum);
++    for (int j = 0; j < 16; ++j) {
++        if (!valid[j]) logp[j] = neg_inf;
++        else if (std::isfinite(scores[j])) logp[j] = (scores[j] - mx) - lsum;
++        else logp[j] = -1e30f;
++    }
++}
++
++// Build a degenerate linear chain PastreePlan from token IDs [0..W-1] (ids[0] == anchor).
++inline void build_linear_pastree_plan(const int32_t* ids, int W, PastreePlan* plan, int pad_to_w = 0) noexcept {
++    if (!plan) return;
++    std::memset(plan, 0, sizeof(*plan));
++    const int n = std::clamp(W, 1, kMaxPastreeCells);
++    const int pad_lim = std::clamp(std::max(n, pad_to_w), n, kMaxPastreeCells);
++    plan->count = n;
++    const int32_t root_id = (ids != nullptr) ? ids[0] : 0;
++    uint32_t mask = 0u;
++    for (int u = 0; u < n; ++u) {
++        plan->ids[u] = (ids != nullptr) ? ids[u] : root_id;
++        plan->parent[u] = static_cast<int8_t>(u - 1);
++        plan->depth[u] = static_cast<int8_t>(u);
++        mask |= (1u << static_cast<uint32_t>(u));
++        plan->anc_mask[u] = mask;
++    }
++    for (int u = n; u < pad_lim; ++u) {
++        plan->ids[u] = root_id;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = (1u << static_cast<uint32_t>(u));
++    }
++    for (int u = pad_lim; u < kMaxPastreeCells; ++u) {
++        plan->ids[u] = 0;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = 0u;
++    }
++}
++
++// Full-lattice [15 * 16 * 16] host reference (for equivalence verification against on-demand builder).
++inline void build_pastree_from_lattice_host(
++    int32_t anchor_id,
++    const int32_t* cand_ids,        // [15 * 16]
++    const float* logp,              // [15 * 16 * 16] row-wise log_softmax
++    int tree_n,
++    PastreePlan* plan,
++    const uint8_t* cand_cnt = nullptr,
++    int pad_to_w = 0) noexcept {
++    if (!plan) return;
++    std::memset(plan, 0, sizeof(*plan));
++    if (tree_n < 1) tree_n = 1;
++    if (tree_n > kMaxPastreeCells) tree_n = kMaxPastreeCells;
++
++    int8_t sorted_slot[kMaxPastreeCells][16];
++    float sorted_lp[kMaxPastreeCells][16];
++    int8_t sorted_cnt[kMaxPastreeCells];
++    int8_t next_rank[kMaxPastreeCells];
++    double node_score[kMaxPastreeCells];
++    int8_t node_slot[kMaxPastreeCells];
++    int32_t raw_id[kMaxPastreeCells];
++    int8_t raw_parent[kMaxPastreeCells];
++    int8_t raw_depth[kMaxPastreeCells];
++
++    raw_id[0] = anchor_id;
++    raw_parent[0] = -1;
++    raw_depth[0] = 0;
++    node_score[0] = 0.0;
++    node_slot[0] = 0;
++
++    auto init_children = [&](int u) {
++        const int d = static_cast<int>(raw_depth[u]);
++        if (d >= 15 || !cand_ids || !logp) {
++            sorted_cnt[u] = 0;
++            next_rank[u] = 16;
++            return;
++        }
++        int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[d]) : 16;
++        if (row_cnt < 0) row_cnt = 0;
++        if (row_cnt > 16) row_cnt = 16;
++        const float* row = logp + d * 256 + (d == 0 ? 0 : static_cast<int>(node_slot[u]) * 16);
++        int cnt = 0;
++        for (int j = 0; j < row_cnt; ++j) {
++            const float v = row[j];
++            if (std::isnan(v) || (std::isinf(v) && v < 0.0f)) continue;
++            sorted_slot[u][cnt] = static_cast<int8_t>(j);
++            sorted_lp[u][cnt] = std::isfinite(v) ? v : -1e30f;
++            ++cnt;
++        }
++        for (int i = 1; i < cnt; ++i) {
++            const float kv = sorted_lp[u][i];
++            const int8_t ki = sorted_slot[u][i];
++            int j = i - 1;
++            while (j >= 0 && (sorted_lp[u][j] < kv || (sorted_lp[u][j] == kv && sorted_slot[u][j] > ki))) {
++                sorted_lp[u][j + 1] = sorted_lp[u][j];
++                sorted_slot[u][j + 1] = sorted_slot[u][j];
++                --j;
++            }
++            sorted_lp[u][j + 1] = kv;
++            sorted_slot[u][j + 1] = ki;
++        }
++        sorted_cnt[u] = static_cast<int8_t>(cnt);
++        next_rank[u] = 0;
++    };
++
++    if (tree_n > 1) init_children(0);
++    else { sorted_cnt[0] = 0; next_rank[0] = 16; }
++
++    int actual_n = 1;
++    for (int cur_n = 1; cur_n < tree_n; ++cur_n) {
++        int best_p = -1;
++        double best_sc = -1e300;
++        int best_d = 99;
++        int best_slot = 99;
++        for (int p = 0; p < cur_n; ++p) {
++            const int rk = static_cast<int>(next_rank[p]);
++            if (rk >= static_cast<int>(sorted_cnt[p])) continue;
++            const double sc = node_score[p] + static_cast<double>(sorted_lp[p][rk]);
++            const int nd = static_cast<int>(raw_depth[p]) + 1;
++            const int ns = static_cast<int>(sorted_slot[p][rk]);
++            const bool better = (best_p < 0) || (sc > best_sc) ||
++                                (sc == best_sc && (nd < best_d ||
++                                                   (nd == best_d && (p < best_p ||
++                                                                     (p == best_p && ns < best_slot)))));
++            if (better) {
++                best_p = p;
++                best_sc = sc;
++                best_d = nd;
++                best_slot = ns;
++            }
++        }
++        if (best_p < 0) break;
++        next_rank[best_p]++;
++        raw_id[cur_n] = cand_ids[(best_d - 1) * 16 + best_slot];
++        raw_parent[cur_n] = static_cast<int8_t>(best_p);
++        raw_depth[cur_n] = static_cast<int8_t>(best_d);
++        node_score[cur_n] = best_sc;
++        node_slot[cur_n] = static_cast<int8_t>(best_slot);
++        actual_n = cur_n + 1;
++        if (cur_n + 1 < tree_n) init_children(cur_n);
++        else { sorted_cnt[cur_n] = 0; next_rank[cur_n] = 16; }
++    }
++
++    int8_t old_to_new[kMaxPastreeCells] = {};
++    int out_idx = 0;
++    for (int d = 0; d <= 15; ++d) {
++        for (int u = 0; u < actual_n; ++u) {
++            if (static_cast<int>(raw_depth[u]) == d) {
++                old_to_new[u] = static_cast<int8_t>(out_idx);
++                plan->ids[out_idx] = raw_id[u];
++                plan->depth[out_idx] = static_cast<int8_t>(d);
++                const int8_t op = raw_parent[u];
++                const int8_t np = (op < 0) ? int8_t(-1) : old_to_new[op];
++                plan->parent[out_idx] = np;
++                plan->anc_mask[out_idx] = (np < 0)
++                    ? 1u
++                    : (plan->anc_mask[np] | (1u << static_cast<uint32_t>(out_idx)));
++                ++out_idx;
++            }
++        }
++    }
++    plan->count = actual_n;
++    const int pad_lim = std::clamp(std::max(actual_n, pad_to_w), actual_n, kMaxPastreeCells);
++    for (int u = actual_n; u < pad_lim; ++u) {
++        // Safe self-attending dummy slot for fixed-width CUDA Graph launch when actual_n < pad_to_w.
++        plan->ids[u] = anchor_id;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = (1u << static_cast<uint32_t>(u));
++    }
++    for (int u = pad_lim; u < kMaxPastreeCells; ++u) {
++        plan->ids[u] = 0;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = 0u;
++    }
++}
++
++// On-demand Host-RAM rank-256 PASTree selector (<= 15 * 16 = 240 dot products for tree_n = 16).
++template <typename CandT>
++inline void cpu_dflash_selector_pastree(
++    const uint16_t* h_sel_pred,        // [vocab, rank] BF16 in Host RAM
++    const uint16_t* h_sel_succ,        // [vocab, rank] BF16 in Host RAM
++    const CandT* cand,                 // [n_steps, 16]
++    const float* gate,                 // [n_steps, rank]
++    PastreePlan* plan,                 // output tree plan
++    int32_t anchor_id,
++    int rank,
++    int vocab,
++    const uint8_t* cand_cnt = nullptr, // [n_steps] or nullptr
++    int tree_n = kDefaultPastreeWidth,
++    int n_steps = 15,
++    int* out_dot_evals = nullptr) noexcept {
++    if (!plan) return;
++    std::memset(plan, 0, sizeof(*plan));
++    if (tree_n < 1) tree_n = 1;
++    if (tree_n > kMaxPastreeCells) tree_n = kMaxPastreeCells;
++    if (n_steps < 0) n_steps = 0;
++    if (n_steps > 15) n_steps = 15;
++
++    int dot_evals = 0;
++    int32_t safe_anchor = (vocab > 0 && anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
++    if (vocab <= 0 || !cand || n_steps == 0 || tree_n == 1) {
++        build_linear_pastree_plan(&safe_anchor, 1, plan, tree_n);
++        if (out_dot_evals) *out_dot_evals = 0;
++        return;
++    }
++
++    int8_t sorted_slot[kMaxPastreeCells][16];
++    float sorted_lp[kMaxPastreeCells][16];
++    int8_t sorted_cnt[kMaxPastreeCells];
++    int8_t next_rank[kMaxPastreeCells];
++    double node_score[kMaxPastreeCells];
++    int8_t node_slot[kMaxPastreeCells];
++    int32_t raw_id[kMaxPastreeCells];
++    int8_t raw_parent[kMaxPastreeCells];
++    int8_t raw_depth[kMaxPastreeCells];
++
++    // Memoize already-evaluated (depth, pred_id) rows across sibling branches that converge on the same token ID.
++    int memo_n = 0;
++    int8_t memo_d[kMaxPastreeCells];
++    int32_t memo_pred[kMaxPastreeCells];
++    int8_t memo_src_u[kMaxPastreeCells];
++
++    raw_id[0] = safe_anchor;
++    raw_parent[0] = -1;
++    raw_depth[0] = 0;
++    node_score[0] = 0.0;
++    node_slot[0] = 0;
++
++    auto init_children = [&](int u) {
++        const int d = static_cast<int>(raw_depth[u]);
++        if (d >= n_steps) {
++            sorted_cnt[u] = 0;
++            next_rank[u] = 16;
++            return;
++        }
++        const int32_t pred_id = raw_id[u];
++        for (int m = 0; m < memo_n; ++m) {
++            if (static_cast<int>(memo_d[m]) == d && memo_pred[m] == pred_id) {
++                const int su = static_cast<int>(memo_src_u[m]);
++                sorted_cnt[u] = sorted_cnt[su];
++                std::memcpy(sorted_slot[u], sorted_slot[su], 16 * sizeof(int8_t));
++                std::memcpy(sorted_lp[u], sorted_lp[su], 16 * sizeof(float));
++                next_rank[u] = 0;
++                return;
++            }
++        }
++
++        int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[d]) : 16;
++        if (row_cnt < 0) row_cnt = 0;
++        if (row_cnt > 16) row_cnt = 16;
++
++        const uint16_t* pred_row = (h_sel_pred && rank > 0 && pred_id >= 0 && pred_id < vocab)
++            ? (h_sel_pred + static_cast<size_t>(pred_id) * static_cast<size_t>(rank))
++            : nullptr;
++        const float* gate_row = (gate && rank > 0)
++            ? (gate + static_cast<size_t>(d) * static_cast<size_t>(rank))
++            : nullptr;
++
++        float raw_scores[16];
++        bool valid[16];
++        for (int c = 0; c < 16; ++c) {
++            if (c >= row_cnt) {
++                valid[c] = false;
++                raw_scores[c] = -std::numeric_limits<float>::infinity();
++                continue;
++            }
++            const CandT& succ = cand[d * 16 + c];
++            const bool ok = (succ.id >= 0 && succ.id < vocab && !std::isnan(succ.score));
++            valid[c] = ok;
++            if (!ok) {
++                raw_scores[c] = -std::numeric_limits<float>::infinity();
++                continue;
++            }
++            const uint16_t* succ_row = (h_sel_succ && rank > 0)
++                ? (h_sel_succ + static_cast<size_t>(succ.id) * static_cast<size_t>(rank))
++                : nullptr;
++            const float dot = cpu_dflash_bilinear_dot32(pred_row, succ_row, gate_row, rank);
++            ++dot_evals;
++            raw_scores[c] = succ.score + dot;
++        }
++
++        float lp[16];
++        pastree_row_log_softmax16_host(raw_scores, valid, lp);
++
++        int cnt = 0;
++        for (int j = 0; j < 16; ++j) {
++            if (!valid[j]) continue;
++            sorted_slot[u][cnt] = static_cast<int8_t>(j);
++            sorted_lp[u][cnt] = std::isfinite(lp[j]) ? lp[j] : -1e30f;
++            ++cnt;
++        }
++        for (int i = 1; i < cnt; ++i) {
++            const float kv = sorted_lp[u][i];
++            const int8_t ki = sorted_slot[u][i];
++            int j = i - 1;
++            while (j >= 0 && (sorted_lp[u][j] < kv || (sorted_lp[u][j] == kv && sorted_slot[u][j] > ki))) {
++                sorted_lp[u][j + 1] = sorted_lp[u][j];
++                sorted_slot[u][j + 1] = sorted_slot[u][j];
++                --j;
++            }
++            sorted_lp[u][j + 1] = kv;
++            sorted_slot[u][j + 1] = ki;
++        }
++        sorted_cnt[u] = static_cast<int8_t>(cnt);
++        next_rank[u] = 0;
++
++        if (memo_n < kMaxPastreeCells) {
++            memo_d[memo_n] = static_cast<int8_t>(d);
++            memo_pred[memo_n] = pred_id;
++            memo_src_u[memo_n] = static_cast<int8_t>(u);
++            ++memo_n;
++        }
++    };
++
++    init_children(0);
++
++    int actual_n = 1;
++    for (int cur_n = 1; cur_n < tree_n; ++cur_n) {
++        int best_p = -1;
++        double best_sc = -1e300;
++        int best_d = 99;
++        int best_slot = 99;
++        for (int p = 0; p < cur_n; ++p) {
++            const int rk = static_cast<int>(next_rank[p]);
++            if (rk >= static_cast<int>(sorted_cnt[p])) continue;
++            const double sc = node_score[p] + static_cast<double>(sorted_lp[p][rk]);
++            const int nd = static_cast<int>(raw_depth[p]) + 1;
++            const int ns = static_cast<int>(sorted_slot[p][rk]);
++            const bool better = (best_p < 0) || (sc > best_sc) ||
++                                (sc == best_sc && (nd < best_d ||
++                                                   (nd == best_d && (p < best_p ||
++                                                                     (p == best_p && ns < best_slot)))));
++            if (better) {
++                best_p = p;
++                best_sc = sc;
++                best_d = nd;
++                best_slot = ns;
++            }
++        }
++        if (best_p < 0) break;
++        next_rank[best_p]++;
++        const int32_t cid = cand[(best_d - 1) * 16 + best_slot].id;
++        raw_id[cur_n] = (cid >= 0 && cid < vocab) ? cid : 0;
++        raw_parent[cur_n] = static_cast<int8_t>(best_p);
++        raw_depth[cur_n] = static_cast<int8_t>(best_d);
++        node_score[cur_n] = best_sc;
++        node_slot[cur_n] = static_cast<int8_t>(best_slot);
++        actual_n = cur_n + 1;
++        // Skip child scoring on the final added node (`cur_n + 1 == tree_n`): keeps dot count <= 15 * 16 = 240!
++        if (cur_n + 1 < tree_n) init_children(cur_n);
++        else { sorted_cnt[cur_n] = 0; next_rank[cur_n] = 16; }
++    }
++
++    int8_t old_to_new[kMaxPastreeCells] = {};
++    int out_idx = 0;
++    for (int d = 0; d <= n_steps; ++d) {
++        for (int u = 0; u < actual_n; ++u) {
++            if (static_cast<int>(raw_depth[u]) == d) {
++                old_to_new[u] = static_cast<int8_t>(out_idx);
++                plan->ids[out_idx] = raw_id[u];
++                plan->depth[out_idx] = static_cast<int8_t>(d);
++                const int8_t op = raw_parent[u];
++                const int8_t np = (op < 0) ? int8_t(-1) : old_to_new[op];
++                plan->parent[out_idx] = np;
++                plan->anc_mask[out_idx] = (np < 0)
++                    ? 1u
++                    : (plan->anc_mask[np] | (1u << static_cast<uint32_t>(out_idx)));
++                ++out_idx;
++            }
++        }
++    }
++    plan->count = actual_n;
++    for (int u = actual_n; u < tree_n; ++u) {
++        plan->ids[u] = safe_anchor;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = (1u << static_cast<uint32_t>(u));
++    }
++    for (int u = tree_n; u < kMaxPastreeCells; ++u) {
++        plan->ids[u] = 0;
++        plan->parent[u] = -1;
++        plan->depth[u] = 0;
++        plan->anc_mask[u] = 0u;
++    }
++    if (out_dot_evals) *out_dot_evals = dot_evals;
++}
++
++// Host-side tree verification walker: traces from root `u = 0` down matching children in `plan`
++// against target-verified next tokens `verified[0..max_w-1]`, stopping cleanly on EOS/EOT,
++// `rem_gen` exhaustion, or leaf/mismatch. Returns `commit_n` in `[1..min(max_w, 16)]`.
++inline int accept_pastree_host(
++    const PastreePlan& plan,
++    const int32_t* verified,
++    int max_w,
++    int rem_gen,
++    int32_t eos_id,
++    int32_t eot_id,
++    TreePath16& out_path,
++    int32_t* out_tokens,
++    bool& out_hit_eos) noexcept {
++    std::memset(&out_path, 0, sizeof(out_path));
++    out_hit_eos = false;
++    if (!verified || !out_tokens || max_w <= 0 || rem_gen <= 0) return 0;
++
++    const int n_nodes = std::clamp(static_cast<int>(plan.count), 1, std::min(max_w, 16));
++    const int max_emit = std::min({max_w, 16, rem_gen});
++    int u = 0;
++    int commit_n = 0;
++    while (commit_n < max_emit) {
++        out_path.idx[commit_n] = static_cast<int8_t>(u);
++        const int32_t next_t = verified[u];
++        out_tokens[commit_n] = next_t;
++        ++commit_n;
++        if (next_t == eos_id || next_t == eot_id) {
++            out_hit_eos = true;
++            break;
++        }
++        if (commit_n >= max_emit) break;
++        int child = -1;
++        for (int v = u + 1; v < n_nodes; ++v) {
++            if (static_cast<int>(plan.parent[v]) == u && plan.ids[v] == next_t) {
++                child = v;
++                break;
++            }
++        }
++        if (child < 0) break;
++        u = child;
++    }
++    return commit_n;
++}
++
++#if defined(__CUDACC__)
++namespace kernels {
++
++struct PastreeCandView {
++    float score;
++    int32_t id;
++};
++
++// Single-CTA 16-warp on-demand GPU PASTree selector (`--host-selector 0`), matching
++// `cpu_dflash_selector_pastree` bit-for-bit with <= 240 bilinear dot products.
++template <typename CandT>
++__global__ void __launch_bounds__(512, 1) k_dflash_selector_pastree(
++    const __nv_bfloat16* __restrict__ pred_cb,
++    const __nv_bfloat16* __restrict__ succ_cb,
++    const CandT* __restrict__ cand,
++    const float* __restrict__ gate,
++    PastreePlan* __restrict__ out_plan,
++    int32_t* __restrict__ out_ids,
++    const int32_t* __restrict__ d_anchor,
++    int rank,
++    int vocab,
++    const uint8_t* __restrict__ cand_cnt,
++    int tree_n) {
++    const int warp = static_cast<int>(threadIdx.x) >> 5;
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++
++    __shared__ float s_row_scores[16];
++    __shared__ uint8_t s_row_valid[16];
++    __shared__ int8_t s_sorted_slot[kMaxPastreeCells][16];
++    __shared__ float s_sorted_lp[kMaxPastreeCells][16];
++    __shared__ int8_t s_sorted_cnt[kMaxPastreeCells];
++    __shared__ int8_t s_next_rank[kMaxPastreeCells];
++    __shared__ double s_node_score[kMaxPastreeCells];
++    __shared__ int32_t s_raw_id[kMaxPastreeCells];
++    __shared__ int8_t s_raw_parent[kMaxPastreeCells];
++    __shared__ int8_t s_raw_depth[kMaxPastreeCells];
++    __shared__ int8_t s_old_to_new[kMaxPastreeCells];
++    __shared__ int s_cur_u;
++    __shared__ int s_actual_n;
++
++    if (tree_n < 1) tree_n = 1;
++    if (tree_n > 16) tree_n = 16;
++
++    if (warp == 0 && lane == 0) {
++        int32_t a = d_anchor ? *d_anchor : 0;
++        if (a < 0 || a >= vocab) a = 0;
++        s_raw_id[0] = a;
++        s_raw_parent[0] = -1;
++        s_raw_depth[0] = 0;
++        s_node_score[0] = 0.0;
++        s_sorted_cnt[0] = 0;
++        s_next_rank[0] = 16;
++        s_cur_u = (tree_n > 1 && vocab > 0) ? 0 : -1;
++        s_actual_n = 1;
++    }
++    __syncthreads();
++
++    for (int step = 0; step < tree_n; ++step) {
++        const int u = s_cur_u;
++        if (u < 0) break;
++        const int d = static_cast<int>(s_raw_depth[u]);
++        if (u + 1 < tree_n && d < 15) {
++            const int row_cnt = cand_cnt ? min(16, max(0, static_cast<int>(cand_cnt[d]))) : 16;
++            const CandT succ = cand[d * 16 + warp];
++            const bool ok = (warp < row_cnt && succ.id >= 0 && succ.id < vocab && !isnan(succ.score));
++            float v = 0.0f;
++            if (ok && pred_cb && succ_cb && gate && rank > 0) {
++                const int32_t pred_id = s_raw_id[u];
++                const __nv_bfloat16* p_row = pred_cb + static_cast<size_t>(pred_id) * rank;
++                const __nv_bfloat16* s_row = succ_cb + static_cast<size_t>(succ.id) * rank;
++                const float* g_row = gate + static_cast<size_t>(d) * rank;
++                // Exact 32-lane FP32 butterfly order matching `cpu_dflash_bilinear_dot32` bit-for-bit.
++                for (int k = lane; k < rank; k += 32) {
++                    const float a = __bfloat162float(__ldg(p_row + k)) * __ldg(g_row + k);
++                    v = fmaf(a, __bfloat162float(__ldg(s_row + k)), v);
++                }
++#pragma unroll
++                for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
++            }
++            if (lane == 0) {
++                s_row_scores[warp] = ok ? (succ.score + v) : -INFINITY;
++                s_row_valid[warp] = ok ? 1u : 0u;
++            }
++        }
++        __syncthreads();
++
++        if (warp == 0 && lane == 0) {
++            if (u + 1 < tree_n && d < 15) {
++                int valid_cnt = 0, pos_inf_cnt = 0, fin_cnt = 0;
++                float mx = -INFINITY;
++                for (int j = 0; j < 16; ++j) {
++                    if (!s_row_valid[j]) continue;
++                    ++valid_cnt;
++                    const float raw = s_row_scores[j];
++                    if (isinf(raw) && raw > 0.0f) ++pos_inf_cnt;
++                    else if (isfinite(raw)) { ++fin_cnt; if (raw > mx) mx = raw; }
++                }
++                float lp[16];
++                if (valid_cnt == 0) {
++                    for (int j = 0; j < 16; ++j) lp[j] = -INFINITY;
++                } else if (pos_inf_cnt > 0) {
++                    const float lpi = -logf(static_cast<float>(pos_inf_cnt));
++                    for (int j = 0; j < 16; ++j) {
++                        lp[j] = !s_row_valid[j] ? -INFINITY : ((isinf(s_row_scores[j]) && s_row_scores[j] > 0.0f) ? lpi : -1e30f);
++                    }
++                } else if (fin_cnt == 0) {
++                    const float lpu = -logf(static_cast<float>(valid_cnt));
++                    for (int j = 0; j < 16; ++j) lp[j] = s_row_valid[j] ? lpu : -INFINITY;
++                } else {
++                    float sum = 0.0f;
++                    for (int j = 0; j < 16; ++j) {
++                        if (s_row_valid[j] && isfinite(s_row_scores[j])) sum += expf(s_row_scores[j] - mx);
++                    }
++                    const float lsum = logf(sum);
++                    for (int j = 0; j < 16; ++j) {
++                        if (!s_row_valid[j]) lp[j] = -INFINITY;
++                        else if (isfinite(s_row_scores[j])) lp[j] = (s_row_scores[j] - mx) - lsum;
++                        else lp[j] = -1e30f;
++                    }
++                }
++                int cnt = 0;
++                for (int j = 0; j < 16; ++j) {
++                    if (!s_row_valid[j]) continue;
++                    s_sorted_slot[u][cnt] = static_cast<int8_t>(j);
++                    s_sorted_lp[u][cnt] = isfinite(lp[j]) ? lp[j] : -1e30f;
++                    ++cnt;
++                }
++                for (int i = 1; i < cnt; ++i) {
++                    const float kv = s_sorted_lp[u][i];
++                    const int8_t ki = s_sorted_slot[u][i];
++                    int j = i - 1;
++                    while (j >= 0 && (s_sorted_lp[u][j] < kv || (s_sorted_lp[u][j] == kv && s_sorted_slot[u][j] > ki))) {
++                        s_sorted_lp[u][j + 1] = s_sorted_lp[u][j];
++                        s_sorted_slot[u][j + 1] = s_sorted_slot[u][j];
++                        --j;
++                    }
++                    s_sorted_lp[u][j + 1] = kv;
++                    s_sorted_slot[u][j + 1] = ki;
++                }
++                s_sorted_cnt[u] = static_cast<int8_t>(cnt);
++                s_next_rank[u] = 0;
++            } else {
++                s_sorted_cnt[u] = 0;
++                s_next_rank[u] = 16;
++            }
++
++            const int next_n = u + 1;
++            if (next_n >= tree_n) {
++                s_cur_u = -1;
++            } else {
++                int best_p = -1;
++                double best_sc = -1e300;
++                int best_d = 99;
++                int best_slot = 99;
++                for (int p = 0; p < next_n; ++p) {
++                    const int rk = static_cast<int>(s_next_rank[p]);
++                    if (rk >= static_cast<int>(s_sorted_cnt[p])) continue;
++                    const double sc = s_node_score[p] + static_cast<double>(s_sorted_lp[p][rk]);
++                    const int nd = static_cast<int>(s_raw_depth[p]) + 1;
++                    const int ns = static_cast<int>(s_sorted_slot[p][rk]);
++                    const bool better = (best_p < 0) || (sc > best_sc) ||
++                                        (sc == best_sc && (nd < best_d ||
++                                                           (nd == best_d && (p < best_p ||
++                                                                             (p == best_p && ns < best_slot)))));
++                    if (better) {
++                        best_p = p;
++                        best_sc = sc;
++                        best_d = nd;
++                        best_slot = ns;
++                    }
++                }
++                if (best_p < 0) {
++                    s_cur_u = -1;
++                } else {
++                    s_next_rank[best_p]++;
++                    const int32_t cid = cand[(best_d - 1) * 16 + best_slot].id;
++                    s_raw_id[next_n] = (cid >= 0 && cid < vocab) ? cid : 0;
++                    s_raw_parent[next_n] = static_cast<int8_t>(best_p);
++                    s_raw_depth[next_n] = static_cast<int8_t>(best_d);
++                    s_node_score[next_n] = best_sc;
++                    s_actual_n = next_n + 1;
++                    s_cur_u = next_n;
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    if (warp == 0 && lane == 0) {
++        const int actual_n = s_actual_n;
++        const int32_t safe_anchor = s_raw_id[0];
++        int out_idx = 0;
++        for (int d = 0; d <= 15; ++d) {
++            for (int u = 0; u < actual_n; ++u) {
++                if (static_cast<int>(s_raw_depth[u]) == d) {
++                    s_old_to_new[u] = static_cast<int8_t>(out_idx);
++                    out_plan->ids[out_idx] = s_raw_id[u];
++                    out_plan->depth[out_idx] = static_cast<int8_t>(d);
++                    const int8_t op = s_raw_parent[u];
++                    const int8_t np = (op < 0) ? int8_t(-1) : s_old_to_new[op];
++                    out_plan->parent[out_idx] = np;
++                    out_plan->anc_mask[out_idx] = (np < 0)
++                        ? 1u
++                        : (out_plan->anc_mask[np] | (1u << static_cast<uint32_t>(out_idx)));
++                    if (out_ids && out_idx < tree_n) out_ids[out_idx] = s_raw_id[u];
++                    ++out_idx;
++                }
++            }
++        }
++        out_plan->count = actual_n;
++        for (int u = actual_n; u < tree_n; ++u) {
++            out_plan->ids[u] = safe_anchor;
++            out_plan->parent[u] = -1;
++            out_plan->depth[u] = 0;
++            out_plan->anc_mask[u] = (1u << static_cast<uint32_t>(u));
++            if (out_ids) out_ids[u] = safe_anchor;
++        }
++        for (int u = tree_n; u < kMaxPastreeCells; ++u) {
++            out_plan->ids[u] = 0;
++            out_plan->parent[u] = -1;
++            out_plan->depth[u] = 0;
++            out_plan->anc_mask[u] = 0u;
++        }
++    }
++}
++
++// Single-launch multi-layer Shadow KV -> Main KV committer across all layers on one device.
++// Grid: (n_layers, commit_n), Block: 128 threads.
++__global__ void __launch_bounds__(128) k_commit_tree_kv(
++    const TreeKvLayerDesc* __restrict__ layers,
++    int pos0,
++    TreePath16 path,
++    int n_layers,
++    int commit_n) {
++    const int l = static_cast<int>(blockIdx.x);
++    const int step = static_cast<int>(blockIdx.y);
++    if (l >= n_layers || step >= commit_n) return;
++
++    const int src_row = static_cast<int>(path.idx[step]);
++    if (src_row < 0 || src_row >= 16) return;
++
++    const TreeKvLayerDesc desc = layers[l];
++    if (!desc.main_k || !desc.main_v || !desc.shadow_k || !desc.shadow_v) return;
++
++    const int abs_pos = pos0 + step;
++    int dst_slot = abs_pos;
++    if (desc.ring_cap > 0) {
++        if ((desc.ring_cap & (desc.ring_cap - 1)) == 0) {
++            dst_slot = abs_pos & (desc.ring_cap - 1);
++        } else {
++            dst_slot = static_cast<int>(static_cast<uint32_t>(abs_pos) % static_cast<uint32_t>(desc.ring_cap));
++        }
++    }
++
++    const int tid = static_cast<int>(threadIdx.x);
++    auto copy_row = [&](uint8_t* dst, const uint8_t* src, uint32_t nbytes) {
++        if ((nbytes & 15u) == 0u &&
++            ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
++            const uint32_t n16 = nbytes >> 4;
++            uint4* d16 = reinterpret_cast<uint4*>(dst);
++            const uint4* s16 = reinterpret_cast<const uint4*>(src);
++            for (uint32_t i = static_cast<uint32_t>(tid); i < n16; i += 128u) {
++                d16[i] = s16[i];
++            }
++        } else if ((nbytes & 3u) == 0u &&
++                   ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u) {
++            const uint32_t n4 = nbytes >> 2;
++            uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
++            const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
++            for (uint32_t i = static_cast<uint32_t>(tid); i < n4; i += 128u) {
++                d4[i] = s4[i];
++            }
++        } else {
++            for (uint32_t i = static_cast<uint32_t>(tid); i < nbytes; i += 128u) {
++                dst[i] = src[i];
++            }
++        }
++    };
++
++    uint8_t* mk = static_cast<uint8_t*>(desc.main_k) + static_cast<size_t>(dst_slot) * desc.k_rb;
++    const uint8_t* sk = static_cast<const uint8_t*>(desc.shadow_k) + static_cast<size_t>(src_row) * desc.k_rb;
++    copy_row(mk, sk, desc.k_rb);
++
++    uint8_t* mv = static_cast<uint8_t*>(desc.main_v) + static_cast<size_t>(dst_slot) * desc.v_rb;
++    const uint8_t* sv = static_cast<const uint8_t*>(desc.shadow_v) + static_cast<size_t>(src_row) * desc.v_rb;
++    copy_row(mv, sv, desc.v_rb);
++}
++
++// Gather accepted DFlash-2 tap rows `src + path.idx[step] * row_floats` into contiguous `dst + step * row_floats`.
++// Grid: (commit_n), Block: 256 threads.
++__global__ void __launch_bounds__(256) k_gather_tree_taps(
++    const float* __restrict__ src,
++    float* __restrict__ dst,
++    TreePath16 path,
++    int row_floats) {
++    const int step = static_cast<int>(blockIdx.x);
++    const int src_row = static_cast<int>(path.idx[step]);
++    if (src_row < 0 || src_row >= 16) return;
++    const float* s = src + static_cast<size_t>(src_row) * static_cast<size_t>(row_floats);
++    float* d = dst + static_cast<size_t>(step) * static_cast<size_t>(row_floats);
++    const int tid = static_cast<int>(threadIdx.x);
++    if ((row_floats & 3) == 0 &&
++        ((reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d)) & 15u) == 0u) {
++        const int n4 = row_floats >> 2;
++        const float4* s4 = reinterpret_cast<const float4*>(s);
++        float4* d4 = reinterpret_cast<float4*>(d);
++        for (int i = tid; i < n4; i += 256) d4[i] = s4[i];
++    } else {
++        for (int i = tid; i < row_floats; i += 256) d[i] = s[i];
++    }
++}
++
++template <typename CandT>
++inline void launch_dflash_selector_pastree(
++    const __nv_bfloat16* pred_cb,
++    const __nv_bfloat16* succ_cb,
++    const CandT* cand,
++    const float* gate,
++    PastreePlan* out_plan,
++    int32_t* out_ids,
++    const int32_t* d_anchor,
++    int rank,
++    int vocab,
++    const uint8_t* cand_cnt,
++    int tree_n,
++    cudaStream_t stream) {
++    k_dflash_selector_pastree<CandT><<<1, 512, 0, stream>>>(
++        pred_cb, succ_cb, cand, gate, out_plan, out_ids, d_anchor, rank, vocab, cand_cnt, tree_n);
++}
++
++inline void launch_commit_tree_kv(
++    const TreeKvLayerDesc* d_layers,
++    int pos0,
++    const TreePath16& path,
++    int n_layers,
++    int commit_n,
++    cudaStream_t stream) {
++    if (!d_layers || n_layers <= 0 || commit_n <= 0) return;
++    k_commit_tree_kv<<<dim3(static_cast<unsigned>(n_layers), static_cast<unsigned>(commit_n)), 128, 0, stream>>>(
++        d_layers, pos0, path, n_layers, commit_n);
++}
++
++inline void launch_gather_tree_taps(
++    const float* src,
++    float* dst,
++    const TreePath16& path,
++    int commit_n,
++    int row_floats,
++    cudaStream_t stream) {
++    if (!src || !dst || commit_n <= 0 || row_floats <= 0) return;
++    k_gather_tree_taps<<<static_cast<unsigned>(commit_n), 256, 0, stream>>>(src, dst, path, row_floats);
++}
++
++} // namespace kernels
++#endif // defined(__CUDACC__)
++
++} // namespace strata::glimmer
+diff --git a/engine/src/glimmer/glimmer_runtime_flags.hpp b/engine/src/glimmer/glimmer_runtime_flags.hpp
+index 976fc7cb6..c96d6ae6a 100644
+--- a/engine/src/glimmer/glimmer_runtime_flags.hpp
++++ b/engine/src/glimmer/glimmer_runtime_flags.hpp
+@@ -260,6 +260,7 @@ struct GlimmerRuntimeFlags {
+     bool has_kv_splits_t16 = false;
+ 
+     SpecMode spec_mode = SpecMode::Default;   // GLIMMER_SPEC_MODE ("ze")
++    int draft_tree_override = -1;             // GLIMMER_DRAFT_TREE (-1=unset, 0=chain, 1=pastree)
+     int tc16_bm_mode = 0;                     // GLIMMER_TC16_BM (0=auto, 16/32/64)
+     int kv_resident_override = -1;            // GLIMMER_KV_RESIDENT (-1=auto, 0..13)
+     double vram_gib_cap = 0.0;                // GLIMMER_VRAM_GIB (0=disabled, else >= 4.0)
+@@ -386,6 +387,16 @@ struct GlimmerRuntimeFlags {
+         }
+ 
+         f.spec_mode = parse_spec_mode(lookup("GLIMMER_SPEC_MODE"));
++        if (const char* dt_raw = lookup("GLIMMER_DRAFT_TREE")) {
++            const std::string_view dt_sv(dt_raw);
++            if (detail::eq_ascii_icase(dt_sv, "pastree") || detail::eq_ascii_icase(dt_sv, "tree") ||
++                dt_sv == "1" || detail::eq_ascii_icase(dt_sv, "on") || detail::eq_ascii_icase(dt_sv, "true")) {
++                f.draft_tree_override = 1;
++            } else if (detail::eq_ascii_icase(dt_sv, "chain") || dt_sv == "0" ||
++                       detail::eq_ascii_icase(dt_sv, "off") || detail::eq_ascii_icase(dt_sv, "false")) {
++                f.draft_tree_override = 0;
++            }
++        }
+         f.tc16_bm_mode = parse_tc16_bm(lookup("GLIMMER_TC16_BM"));
+ 
+         int kv_res = 0;

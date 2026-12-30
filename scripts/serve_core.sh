@@ -37,6 +37,7 @@ CTX="0"
 KV_GLOBAL="auto"
 PREFILL_CHUNK="0"
 PARALLEL="1"
+DRAFT_TREE=""
 REASONING_EFFORT="xhigh"
 DISK_CACHE_DIR=""
 DISK_CACHE_MAX_MIB="10240"
@@ -75,6 +76,7 @@ Options:
   --kv FMT                     Global KV format (default: auto -> nvfp4_v2 for >512K, nvfp4 for <=512K)
   --prefill-chunk N            Strata prefill chunk size (default: auto -> 512 for >512K, 1024 for <=512K)
   --parallel N                 Concurrent slots (default: 1)
+  --draft-tree pastree|chain   DFlash-2 verification topology (default: pastree, or GLIMMER_DRAFT_TREE)
   --effort low|medium|high|xhigh  Default reasoning effort (default: xhigh)
   --disk-cache-dir DIR         SSD persistent KV cache dir (default: ./kv_cache, ON by default)
   --disk-cache-max-mib N       Max SSD cache size in MiB (default: 10240; 0 disables)
@@ -110,6 +112,7 @@ while [[ $# -gt 0 ]]; do
     --kv)                    KV_GLOBAL="$2"; shift 2 ;;
     --prefill-chunk)         PREFILL_CHUNK="$2"; shift 2 ;;
     --parallel)              PARALLEL="$2"; shift 2 ;;
+    --draft-tree)            DRAFT_TREE="$2"; shift 2 ;;
     --effort)                REASONING_EFFORT="$2"; shift 2 ;;
     --disk-cache-dir)        DISK_CACHE_DIR="$2"; shift 2 ;;
     --disk-cache-max-mib)    DISK_CACHE_MAX_MIB="$2"; shift 2 ;;
@@ -133,6 +136,11 @@ done
 
 if [[ "${ENGINE}" != "strata" && "${ENGINE}" != "llama" ]]; then
   echo "[error] --engine must be 'strata' or 'llama' (got '${ENGINE}')" >&2
+  exit 1
+fi
+
+if [[ -n "${DRAFT_TREE}" && "${DRAFT_TREE}" != "chain" && "${DRAFT_TREE}" != "pastree" ]]; then
+  echo "[error] --draft-tree must be 'chain' or 'pastree' (got '${DRAFT_TREE}')" >&2
   exit 1
 fi
 
@@ -393,6 +401,17 @@ fi
 # Engine: Strata (Blackwell 1M 13/13 GPU Zero-Spill)
 # ==============================================================================
 if [[ "${ENGINE}" == "strata" ]]; then
+  if [[ -n "${DRAFT_TREE}" ]]; then
+    DRAFT_TREE_EFFECTIVE="${DRAFT_TREE}"
+  elif [[ -n "${GLIMMER_DRAFT_TREE:-}" ]]; then
+    case "$(printf '%s' "${GLIMMER_DRAFT_TREE}" | tr '[:upper:]' '[:lower:]')" in
+      0|off|false|chain) DRAFT_TREE_EFFECTIVE="chain" ;;
+      *)                 DRAFT_TREE_EFFECTIVE="pastree" ;;
+    esac
+  else
+    DRAFT_TREE_EFFECTIVE="pastree"
+  fi
+
   SPILL_DIR="${BUILD_DIR}/strata_kv_spill"
   ENGINE_ARGS=(
     --model "${RESOLVED_MODEL}"
@@ -407,7 +426,9 @@ if [[ "${ENGINE}" == "strata" ]]; then
   )
   [[ "${NO_ELASTIC}" -eq 0 ]] && ENGINE_ARGS+=(--kv-init 65536)
   [[ "${HAS_VISION}" -eq 1 ]] && ENGINE_ARGS+=(--mmproj "${RESOLVED_MMPROJ}" --vision-mode cpu)
-  [[ "${HAS_DRAFT}" -eq 1 ]]  && ENGINE_ARGS+=(--draft "${RESOLVED_DRAFT}")
+  if [[ "${HAS_DRAFT}" -eq 1 ]]; then
+    ENGINE_ARGS+=(--draft "${RESOLVED_DRAFT}" --draft-tree "${DRAFT_TREE_EFFECTIVE}")
+  fi
   if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then
     ENGINE_ARGS+=(
       --disk-cache-dir "${RESOLVED_DISK_CACHE}"
@@ -460,7 +481,7 @@ if [[ "${ENGINE}" == "strata" ]]; then
   echo " muse-strata-vram16gb-blackwell :: Strata ${CTX_LABEL} Full-Kit Server (Linux)"
   echo "  Endpoint : http://${HOST_ADDR}:${PORT}/v1  (Web Chat: http://${HOST_ADDR}:${PORT}/)"
   echo "  Model    : $(basename "${RESOLVED_MODEL}") (ctx=${CTX}, kv=${KV_GLOBAL}, chunk=${PREFILL_CHUNK}, effort=${REASONING_EFFORT})"
-  echo "  DFlash-2 : $([[ "${HAS_DRAFT}" -eq 1 ]] && basename "${RESOLVED_DRAFT}" || echo OFF)"
+  echo "  DFlash-2 : $([[ "${HAS_DRAFT}" -eq 1 ]] && echo "$(basename "${RESOLVED_DRAFT}") (tree=${DRAFT_TREE_EFFECTIVE})" || echo OFF)"
   echo "  Vision   : $([[ "${HAS_VISION}" -eq 1 ]] && echo "$(basename "${RESOLVED_MMPROJ}") (CPU, 0 VRAM)" || echo OFF)"
   if [[ -n "${RESOLVED_DISK_CACHE}" ]]; then
     RET_TEXT="$([[ "${CACHE_RETENTION_DAYS}" -gt 0 ]] && echo "${CACHE_RETENTION_DAYS}d auto-purge" || echo "no expiry")"
