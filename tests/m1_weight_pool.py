@@ -1,4 +1,4 @@
-"""Opt-in V5 integration test. Run on an idle SM120 GPU with the patched CUDA build."""
+"""Opt-in V9/V5 integration test. Run on an idle SM120 GPU with the patched CUDA build."""
 import argparse
 import json
 import os
@@ -18,7 +18,7 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def run(exe, models, folder, ctx, pooled):
+def run(exe, models, model_path, folder, ctx, pooled):
     # In the 1M configuration, >32K crosses the segmented attention threshold.
     # The short generation exercises the independent LM head and DFlash after the pool.
     long = ctx == 1048576
@@ -36,7 +36,7 @@ def run(exe, models, folder, ctx, pooled):
     source = dest / "jobs.jsonl"
     source.write_text("".join(json.dumps(j) + "\n" for j in jobs), encoding="ascii")
     args = [
-        str(exe), "--model", str(models / "muse-glimmer-1.5-pyrin-custom-v5.gguf"),
+        str(exe), "--model", str(model_path),
         "--draft", str(models / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
         "--mmproj", str(models / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
         "--vision-mode", "cpu", "--ctx", str(ctx), "--kv", "nvfp4_v2" if long else "nvfp4",
@@ -76,17 +76,29 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--exe", type=Path, default=ROOT / "build/strata/Release/strata-glimmer.exe")
     p.add_argument("--models", type=Path, default=ROOT / "models")
+    p.add_argument("--model-file", type=str, default="muse-glimmer-1.5-pyrin-custom-v9.gguf",
+                   help="Target GGUF filename under --models (or absolute path; falls back to V5 if default is absent)")
     p.add_argument("--out", type=Path)
     args = p.parse_args()
-    dest = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="m1-v5-"))
+    models_dir = args.models.resolve()
+    model_path = Path(args.model_file)
+    if not model_path.is_absolute():
+        model_path = models_dir / args.model_file
+        if not model_path.is_file() and args.model_file == "muse-glimmer-1.5-pyrin-custom-v9.gguf":
+            v5_fallback = models_dir / "muse-glimmer-1.5-pyrin-custom-v5.gguf"
+            if v5_fallback.is_file():
+                model_path = v5_fallback
+    model_path = model_path.resolve()
+    dest = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="m1-glimmer-"))
     dest.mkdir(parents=True, exist_ok=True)
+    print("Model:", model_path, flush=True)
     print("Logs in", dest, flush=True)
-    control = run(args.exe.resolve(), args.models.resolve(), dest, 1048576, False)
-    pooled = run(args.exe.resolve(), args.models.resolve(), dest, 1048576, True)
+    control = run(args.exe.resolve(), models_dir, model_path, dest, 1048576, False)
+    pooled = run(args.exe.resolve(), models_dir, model_path, dest, 1048576, True)
     require(control[0] == pooled[0], "Teacher-forced IDs, logits or logsumexp changed")
     require(control[1] == pooled[1], "Greedy decode changed")
-    run(args.exe.resolve(), args.models.resolve(), dest, 524288, True)
-    print("PASS: V5 teacher-forced top-64, greedy DFlash and 512K fallback")
+    run(args.exe.resolve(), models_dir, model_path, dest, 524288, True)
+    print(f"PASS: {model_path.name} teacher-forced top-64, greedy DFlash and 512K fallback")
 
 
 if __name__ == "__main__":

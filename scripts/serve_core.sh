@@ -2,9 +2,9 @@
 # Full-kit Linux launcher for muse-strata-vram16gb-blackwell.
 #
 # One-command workflow for RTX 5080 (Blackwell sm_120a, 16 GB VRAM) and
-# PyRin/muse-glimmer-1.5-pyrin-custom-v5:
+# PyRin/muse-glimmer-1.5-pyrin-custom-v9:
 #   1. Optionally applies patches and builds strata-glimmer (or llama-server) (--build)
-#   2. Optionally downloads companion V5 GGUF, bundled Q8_0 mmproj, and Meta DFlash-2 (--download)
+#   2. Optionally downloads companion V9 GGUF, bundled Q8_0 mmproj, and Meta DFlash-2 (--download)
 #   3. Automatically prepares a local Python .venv for Strata's OpenAI/Anthropic HTTP server
 #   4. Launches the OpenAI-compatible (+ Anthropic /v1/messages & Web Chat UI) server
 #
@@ -20,10 +20,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build"
 MODELS_DIR="${SCRIPT_DIR}/models"
 
-HF_MODEL_REPO="PyRin/muse-glimmer-1.5-pyrin-custom-v5"
+HF_MODEL_REPO="PyRin/muse-glimmer-1.5-pyrin-custom-v9"
 HF_DRAFT_REPO="meta-models/Muse-Glimmer-1.5-30B-GGUF"
 
-DEFAULT_MODEL_FILE="muse-glimmer-1.5-pyrin-custom-v5.gguf"
+DEFAULT_MODEL_FILE="muse-glimmer-1.5-pyrin-custom-v9.gguf"
 DEFAULT_MMPROJ_FILE="mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
 DEFAULT_DRAFT_FILE="dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 
@@ -63,7 +63,7 @@ Usage: ./serve_1m.sh [options]  |  ./serve_512k.sh [options]
 Options:
   --engine strata|llama        Inference engine (default: strata)
   --build                      Apply patches to vendor/ submodule and build engine
-  --download                   Download V5 model, mmproj (Q8_0), and Meta DFlash-2
+  --download                   Download V9 model, mmproj (Q8_0), and Meta DFlash-2
   --models-dir DIR             Model directory (default: ./models)
   --model-path FILE            Explicit path to main GGUF
   --mmproj-path FILE           Explicit path to vision mmproj GGUF
