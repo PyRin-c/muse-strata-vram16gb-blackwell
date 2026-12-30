@@ -2,9 +2,9 @@
 
 [日本語 (Main)](README.md) | **English**
 
-16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack, reproducible build system, and one-command full-kit launcher purpose-built for running **[`PyRin/muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v5)** (and compatible `Muse-Glimmer-1.5-30B` GGUFs) up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
+16 GB VRAM Blackwell (`sm_120a`, e.g. RTX 5080) optimization patch stack, reproducible build system, and one-command full-kit launcher purpose-built for running **[`PyRin/muse-glimmer-1.5-pyrin-custom-v9`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v9)** (and compatible `Muse-Glimmer-1.5-30B` GGUFs such as V5) up to **1M context (`1,048,576`)** with **13/13 Global NVFP4 KV layers resident in VRAM (`0.0 MiB` host spill)**, **Meta DFlash-2 speculative decoding**, and **50-layer CPU-offloaded Vision**.
 
-> **Recommended Companion Model (Hugging Face)**: [`PyRin/muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v5) (`10.220 GiB` LLM + bundled `1.914 GiB` `mmproj-Q8_0`) — quantized specifically to match this engine's `13/13` zero-spill 1M VRAM ceiling and zero-VRAM raw `IQ2/IQ3` fused Blackwell kernels.
+> **Recommended Companion Model (Hugging Face)**: [`PyRin/muse-glimmer-1.5-pyrin-custom-v9`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v9) (`9.950 GB` / `9.267 GiB` LLM, `8.550 GiB` active GPU weights + bundled `1.914 GiB` `mmproj-Q8_0`) — quantized directly from `nokeepai/Muse-Glimmer-1.5-30B-Unbound` BF16 to satisfy this engine's `13/13` zero-spill 1M VRAM budget, zero-VRAM raw `IQ2/IQ3` fused Blackwell kernels, and SM120 `S1`/`S2`/`S4`/`M1` paths ([`PyRin/muse-glimmer-1.5-pyrin-custom-v5`](https://huggingface.co/PyRin/muse-glimmer-1.5-pyrin-custom-v5) remains 100% compatible).
 
 Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git submodules under `vendor/`, and every optimization is maintained as an auditable, ordered patch series under `patches/`.
 
@@ -14,8 +14,8 @@ Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git 
 
 Two ready-to-use root launchers are provided for both Windows and Linux — **512K (`serve_512k`, recommended)** and **1M (`serve_1m`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
 
-- **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). Fits full 512K + DFlash-2 in `12.98 GiB` (`~1.3 GiB` free VRAM headroom on Windows desktop) for rock-solid speed across 0–512K (`213.5 t/s` @ 128K / `145.0 t/s` @ 256K / `102.0 t/s` @ 512K)
-- **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
+- **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). With v9: `11.08 GiB` elastic-64K startup / `12.65 GiB` full pre-alloc (`-330 MiB` vs V5), reaching `3,836 pp/s` @ 128K and `2,794 pp/s` @ 256K with `S1/S2/S4` enabled.
+- **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; v9 elastic-64K `10.68 GiB` / full pre-alloc `13.22 GiB`; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
 - **Shared Defaults (All ON out of the box)**: **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
@@ -57,7 +57,25 @@ chmod +x ./serve_512k.sh ./serve_1m.sh ./stop_server.sh
 
 ---
 
-## Benchmark Highlights (RTX 5080 16 GB, `muse-glimmer-1.5-pyrin-custom-v5`)
+## Benchmark Highlights (RTX 5080 16 GB)
+
+### 1. Default Companion `muse-glimmer-1.5-pyrin-custom-v9` (`9.950 GB` / `8.550 GiB` GPU weights)
+
+Measured on Windows 11 x64, RTX 5080 16 GB, patches `0001–0011`, Meta DFlash-2 (`Q4_K`, `--host-selector 1`), 50-layer CPU Vision (`Q8_0`), `--kv-swa q8_0 --suffix 1`:
+
+| Mode / Workload | Engine VRAM (`device`) | `nvidia-smi` / Peak | Prefill | Decode / Notes |
+|---|---:|---:|---:|---|
+| **`serve_512k` Startup (Elastic-64K / Full Pre-Alloc)** | **`11.08 / 12.65 GiB`** | `1,463 / 440 MiB` free | — | `13/13` GPU, `0.0 MiB` spill, `gpu_emb=1` |
+| **`serve_1m` + `M1/S1/S2/S4` Startup (Elastic-64K / Full)** | **`10.68 / 13.22 GiB`** | **`2,570` / `456 MiB`** free | — | `M1` weight pool saves `-320 MiB` driver overhead (`13/13` zero-spill) |
+| **`serve_512k` + `S1/S2/S4` (16K / 64K / 128K / 256K JA)** | `11.08 GiB` | Peak `14,889 MiB` | **`5,950 / 4,783 / 3,836 / 2,794 pp/s`** | `83.7 / 58.8 / 59.2 / 65.2 t/s` (`+20–30%` prefill vs default) |
+| **`serve_1m` + `M1/S1/S2/S4` (16K / 128K / 256K, `nvfp4_v2`)** | `10.68 GiB` | Peak **`13,934 MiB`** | **`5,132 / 3,479 / 2,515 pp/s`** | `64.5 / 63.1 / 50.4 t/s` (`2,044 MiB` free at 256K) |
+| **vs V5 Head-to-Head (EN 16K / Code 16K / EN 128K)** | `-0.33 GiB` lighter | — | `6,063 / 6,086 / 3,868 pp/s` | **`115.7 / 86.4 / 91.5 t/s`** (`+3.6% / +8.8% / +5.1%` vs V5) |
+| **vs V5 High-Accept Decode (16K / 32K)** | `-0.33 GiB` lighter | — | `6,048 / 5,636 pp/s` | **`336.3 / 288.3 t/s`** (`+6.4% / +10.5%` vs V5 `315.9 / 261.0`) |
+| **45-Chunk Multi-Domain PPL ↓** | — | — | — | **`4.9648 ± 0.1109`** (`-0.0415` better than V5 `5.0063`) |
+
+*(Note: For long Japanese creative writing / roleplay, passing `repetition_penalty: 1.05, presence_penalty: 0.25, penalty_last_n: 128` — or `repeat_penalty: 1.08, repeat_last_n: 128` — eliminates stochastic Japanese repetition loops while keeping English/code tasks fastest with no penalty.)*
+
+### 2. Reference: Previous `muse-glimmer-1.5-pyrin-custom-v5` 5-Task Recall & 1M NIAH (Patches `0001–0007`)
 
 Measured on Windows 11 x64, RTX 5080 16 GB, Meta DFlash-2 (`Q4_K`, `--host-selector 1`), 50-layer CPU Vision (`Q8_0`), `--kv nvfp4 --kv-swa q8_0 --elastic 1 --kv-init 65536 --prefill-chunk 1024 --suffix 1`:
 
@@ -112,10 +130,10 @@ muse-strata-vram16gb-blackwell/
 5. **`0005-muse-tool-markup-retry.patch`** — `MuseOutputParser` inline tool-markup retry support in `terminal/serve` (25/25 unit tests passing).
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — Fixes 135K Suffix history silent freeze (`kGenReserve = 16384` + safe sliding-window compaction), overlaps CPU SAM construction asynchronously with GPU prefill, adds DFlash-2 cooperative Wide-32/64 promotion gating & miss cooldown, and separates `suffix_offered`/`suffix_accepted` stats.
 7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Adds asymmetric Global KV format `--kv nvfp4_v2` (`K=NVFP4` 144 B/tok + `V=asymmetric 2-bit block-128` 72 B/tok = 216 B/layer/tok, saving `-0.914 GiB` at 1M across FlashAttention, Split-K TC, Paged Decode, and `.glmkv` SSD disk cache) plus `>512K`-only workspace caps (`chunk=512`, `solo_logit_cap=32`, `tile_deq_pool=32 MiB`, total `-1.15 GiB` at 1M with zero impact on `<=512K`).
-8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
-9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
+8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V9/V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
+9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V9/V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
 10. **`0010-glimmer-s4-global-pair-max.patch`** — Set `GLIMMER_S4_GLOBAL=1` before launch to double-buffer K/V and reduce FP16 score maxima in SM120 Global Attention. Disabled by default. Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
-11. **`0011-glimmer-m1-weight-pool.patch`** — Set `GLIMMER_M1_POOL=1` to allocate the quantized matrices of all 52 V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Off by default.
+11. **`0011-glimmer-m1-weight-pool.patch`** — Set `GLIMMER_M1_POOL=1` to allocate the quantized matrices of all 52 V9/V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Off by default.
 
 #### Try 1M with 512-token chunks on Windows
 
@@ -129,7 +147,7 @@ $env:GLIMMER_S4_GLOBAL = '1'
 .\serve_1m.ps1 -PrefillChunk 512
 ```
 
-Look for `[m1] pooled target weights` at startup. Unsupported configurations or insufficient memory for the pool log `[m1] inactive` and use the original allocator. Prefix reuse and progress callbacks can bypass S2. Check the actual `[s2] mode=1 pairs=` count at shutdown. The [V5 integration test](tests/m1_weight_pool.py) compares teacher-forced results and DFlash generation with the pool off and on, and checks fallback at 512K.
+Look for `[m1] pooled target weights` at startup. Unsupported configurations or insufficient memory for the pool log `[m1] inactive` and use the original allocator. Prefix reuse and progress callbacks can bypass S2. Check the actual `[s2] mode=1 pairs=` count at shutdown. The [V9/V5 integration test](tests/m1_weight_pool.py) compares teacher-forced results and DFlash generation with the pool off and on, and checks fallback at 512K.
 
 ### `patches/llama.cpp/`
 1. **`0001-swa-kv-cache-type.patch`** — Adds `--cache-type-k-swa` and `--cache-type-v-swa` to decouple Sliding Window Attention (SWA) KV quantization from Global Attention KV quantization (e.g., SWA `q8_0` + Global `q4_0`).
@@ -148,9 +166,9 @@ Look for `[m1] pooled target weights` at startup. Unsupported configurations or 
 # Build llama.cpp tools & server
 .\scripts\build_llama.ps1 -CudaArchs "120"
 
-# Download companion V5 model + bundled mmproj (Q8_0)
-hf download PyRin/muse-glimmer-1.5-pyrin-custom-v5 `
-  muse-glimmer-1.5-pyrin-custom-v5.gguf `
+# Download companion V9 model + bundled mmproj (Q8_0)
+hf download PyRin/muse-glimmer-1.5-pyrin-custom-v9 `
+  muse-glimmer-1.5-pyrin-custom-v9.gguf `
   mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf `
   --local-dir .\models
 

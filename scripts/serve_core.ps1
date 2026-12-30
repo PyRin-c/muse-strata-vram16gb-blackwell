@@ -2,9 +2,9 @@
 .SYNOPSIS
     Full-kit Windows launcher for muse-strata-vram16gb-blackwell.
 .DESCRIPTION
-    One-command workflow for RTX 5080 (Blackwell sm_120a, 16 GB VRAM) and PyRin/muse-glimmer-1.5-pyrin-custom-v5:
+    One-command workflow for RTX 5080 (Blackwell sm_120a, 16 GB VRAM) and PyRin/muse-glimmer-1.5-pyrin-custom-v9:
       1. Optionally applies patches and builds strata-glimmer (or llama-server) (-Build)
-      2. Optionally downloads the companion V5 GGUF, bundled Q8_0 mmproj, and official Meta DFlash-2 drafter (-Download)
+      2. Optionally downloads the companion V9 GGUF, bundled Q8_0 mmproj, and official Meta DFlash-2 drafter (-Download)
       3. Automatically prepares a local Python .venv for Strata's OpenAI/Anthropic HTTP server if needed
       4. Launches the OpenAI-compatible (+ Anthropic /v1/messages & Web Chat UI) server at http://127.0.0.1:8080
 .EXAMPLE
@@ -64,10 +64,10 @@ $ErrorActionPreference = "Stop"
 $RepoRoot     = Split-Path -Parent $PSScriptRoot
 $BuildDir     = Join-Path $RepoRoot "build"
 $ModelsRoot   = if ($ModelsDir) { $ModelsDir } else { Join-Path $RepoRoot "models" }
-$HfModelRepo  = "PyRin/muse-glimmer-1.5-pyrin-custom-v5"
+$HfModelRepo  = "PyRin/muse-glimmer-1.5-pyrin-custom-v9"
 $HfDraftRepo  = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
 
-$DefaultModelFile  = "muse-glimmer-1.5-pyrin-custom-v5.gguf"
+$DefaultModelFile  = "muse-glimmer-1.5-pyrin-custom-v9.gguf"
 $DefaultMmprojFile = "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
 $DefaultDraftFile  = "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
 
