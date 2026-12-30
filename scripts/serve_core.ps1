@@ -55,6 +55,7 @@ param(
     [switch]$NoDraft,
     [switch]$NoSuffix,
     [switch]$NoElastic,
+    [switch]$NoSm120Opt,
     [switch]$RawEngine,
     [switch]$DryRun
 )
@@ -315,12 +316,44 @@ if ($Engine -eq "strata") {
         $EngineArgs += @("--parallel", "$Parallel")
     }
 
+    # Blackwell SM120 opt-in optimizations (patches 0008-0011):
+    # Enable by default in the launcher while honoring explicit caller overrides.
+    # Each patch safely falls back to the baseline path when preconditions are not met
+    # (e.g., M1 is automatically inactive at <=512K; S2 falls back on cache reuse/progress).
+    $Sm120EnvNames = @("GLIMMER_S1_LUT", "GLIMMER_S2_PAIR", "GLIMMER_S4_GLOBAL", "GLIMMER_M1_POOL")
+    $Sm120Env = [ordered]@{}
+    foreach ($envName in $Sm120EnvNames) {
+        if ($NoSm120Opt) {
+            $Sm120Env[$envName] = "0"
+        } else {
+            $existingVal = [Environment]::GetEnvironmentVariable($envName, "Process")
+            $Sm120Env[$envName] = if ([string]::IsNullOrEmpty($existingVal)) { "1" } else { $existingVal }
+        }
+    }
+    $sm120Label = if ($NoSm120Opt) {
+        "OFF (-NoSm120Opt)"
+    } else {
+        "S1=$($Sm120Env['GLIMMER_S1_LUT']) S2=$($Sm120Env['GLIMMER_S2_PAIR']) S4=$($Sm120Env['GLIMMER_S4_GLOBAL']) M1=$($Sm120Env['GLIMMER_M1_POOL']) (auto-guard)"
+    }
+
     if ($RawEngine) {
         Write-Host "[serve] Raw Strata engine mode: $EngineExe --serve $($EngineArgs -join ' ')" -ForegroundColor Cyan
+        Write-Host "[serve] SM120 Opt: $sm120Label" -ForegroundColor Cyan
         if ($DryRun) { exit 0 }
         New-Item -ItemType Directory -Force -Path $SpillDir | Out-Null
-        & $EngineExe --serve @EngineArgs
-        exit $LASTEXITCODE
+        $prevSm120 = @{}
+        foreach ($envName in $Sm120EnvNames) {
+            $prevSm120[$envName] = [Environment]::GetEnvironmentVariable($envName, "Process")
+            [Environment]::SetEnvironmentVariable($envName, $Sm120Env[$envName], "Process")
+        }
+        try {
+            & $EngineExe --serve @EngineArgs
+            exit $LASTEXITCODE
+        } finally {
+            foreach ($envName in $Sm120EnvNames) {
+                [Environment]::SetEnvironmentVariable($envName, $prevSm120[$envName], "Process")
+            }
+        }
     }
 
     $StrataTerminal = Join-Path $RepoRoot "vendor\Strata\terminal"
@@ -376,10 +409,12 @@ if ($Engine -eq "strata") {
     Write-Host "  DFlash-2 : $draftLabel" -ForegroundColor White
     Write-Host "  Vision   : $visionLabel" -ForegroundColor White
     Write-Host "  SSD Cache: $cacheLabel" -ForegroundColor White
+    Write-Host "  SM120 Opt: $sm120Label" -ForegroundColor White
     Write-Host "========================================================================" -ForegroundColor DarkCyan
 
     if ($DryRun) {
         Write-Host "[dry-run] Python: $PyExe" -ForegroundColor Yellow
+        Write-Host "[dry-run] SM120 Env: $(($Sm120Env.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')" -ForegroundColor Yellow
         Write-Host "[dry-run] Config preview:" -ForegroundColor Yellow
         $CfgObj | ConvertTo-Json -Depth 6 | Write-Host
         exit 0
@@ -397,6 +432,11 @@ if ($Engine -eq "strata") {
 
     $prevPyPath = $env:PYTHONPATH
     $prevUtf8   = $env:PYTHONUTF8
+    $prevSm120  = @{}
+    foreach ($envName in $Sm120EnvNames) {
+        $prevSm120[$envName] = [Environment]::GetEnvironmentVariable($envName, "Process")
+        [Environment]::SetEnvironmentVariable($envName, $Sm120Env[$envName], "Process")
+    }
     $env:PYTHONPATH = $StrataTerminal
     $env:PYTHONUTF8 = "1"
     try {
@@ -405,6 +445,9 @@ if ($Engine -eq "strata") {
     } finally {
         $env:PYTHONPATH = $prevPyPath
         $env:PYTHONUTF8 = $prevUtf8
+        foreach ($envName in $Sm120EnvNames) {
+            [Environment]::SetEnvironmentVariable($envName, $prevSm120[$envName], "Process")
+        }
     }
 }
 
