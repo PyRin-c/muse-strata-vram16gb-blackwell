@@ -14,9 +14,9 @@ Upstream engines (`Strata` and `llama.cpp`) are tracked as pure, unmodified Git 
 
 Two ready-to-use root launchers are provided for both Windows and Linux — **512K (`serve_512k`, recommended)** and **1M (`serve_1m`)** — automating patch application, CUDA compilation, model download, Python `.venv` setup, and OpenAI/Anthropic-compatible server startup:
 
-- **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). With v9: `11.08 GiB` elastic-64K startup / `12.65 GiB` full pre-alloc (`-330 MiB` vs V5), reaching `3,836 pp/s` @ 128K and `2,794 pp/s` @ 256K with `S1/S2/S4` enabled.
-- **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; v9 elastic-64K `10.68 GiB` / full pre-alloc `13.22 GiB`; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
-- **Shared Defaults (All ON out of the box)**: **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
+- **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). With v9 and default-ON SM120 optimizations (`S1/S2/S4`): `11.08 GiB` elastic-64K startup / `12.65 GiB` full pre-alloc (`-330 MiB` vs V5), reaching `3,836 pp/s` @ 128K and `2,794 pp/s` @ 256K.
+- **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`) + SM120 weight pooling (`M1`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; v9 elastic-64K `10.68 GiB` / full pre-alloc `13.22 GiB`; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
+- **Shared Defaults (All ON out of the box)**: **SM120 Optimizations (`S1`/`S2`/`S4`/`M1`, auto-guarded fallback; disable via `-NoSm120Opt` / `--no-sm120-opt`)**, **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
@@ -130,21 +130,25 @@ muse-strata-vram16gb-blackwell/
 5. **`0005-muse-tool-markup-retry.patch`** — `MuseOutputParser` inline tool-markup retry support in `terminal/serve` (25/25 unit tests passing).
 6. **`0006-suffix-1m-dflash-cooperative.patch`** — Fixes 135K Suffix history silent freeze (`kGenReserve = 16384` + safe sliding-window compaction), overlaps CPU SAM construction asynchronously with GPU prefill, adds DFlash-2 cooperative Wide-32/64 promotion gating & miss cooldown, and separates `suffix_offered`/`suffix_accepted` stats.
 7. **`0007-nvfp4-v2-asym-kv-and-1m-workspace.patch`** — Adds asymmetric Global KV format `--kv nvfp4_v2` (`K=NVFP4` 144 B/tok + `V=asymmetric 2-bit block-128` 72 B/tok = 216 B/layer/tok, saving `-0.914 GiB` at 1M across FlashAttention, Split-K TC, Paged Decode, and `.glmkv` SSD disk cache) plus `>512K`-only workspace caps (`chunk=512`, `solo_logit_cap=32`, `tile_deq_pool=32 MiB`, total `-1.15 GiB` at 1M with zero impact on `<=512K`).
-8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V9/V5. Set `GLIMMER_S1_LUT=1` before launch to opt in. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
-9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V9/V5 chunks of 512 or 1024 tokens. This opt-in path covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing. Chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
-10. **`0010-glimmer-s4-global-pair-max.patch`** — Set `GLIMMER_S4_GLOBAL=1` before launch to double-buffer K/V and reduce FP16 score maxima in SM120 Global Attention. Disabled by default. Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
-11. **`0011-glimmer-m1-weight-pool.patch`** — Set `GLIMMER_M1_POOL=1` to allocate the quantized matrices of all 52 V9/V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Off by default.
+8. **`0008-glimmer-s1-iq-nvfp4-lut.patch`** — S1 uses a 10 MiB lookup table for IQ2/IQ3 to NVFP4 weight conversion on Glimmer V9/V5. Enabled by default in `serve_512k` / `serve_1m` (`GLIMMER_S1_LUT=1`); opt-in via env var when invoking `strata-glimmer` directly. Requires a single SM120 GPU, one slot, supported matrices and chunks of at least 512 tokens.
+9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V9/V5 chunks of 512 or 1024 tokens. Enabled by default in `serve_512k` / `serve_1m` (opt-in when invoking `strata-glimmer` directly). Covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing; chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
+10. **`0010-glimmer-s4-global-pair-max.patch`** — `GLIMMER_S4_GLOBAL=1` double-buffers K/V and reduces FP16 score maxima in SM120 Global Attention. Enabled by default in `serve_512k` / `serve_1m` (disabled by default when invoking `strata-glimmer` directly). Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
+11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` allocates the quantized matrices of all 52 V9/V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Enabled by default in `serve_1m` / `serve_512k` and auto-guards to `[m1] inactive` at `<=512K` (off by default when invoking `strata-glimmer` directly).
 
-#### Try 1M with 512-token chunks on Windows
+#### Controlling SM120 Optimizations (`S1`/`S2`/`S4`/`M1`)
 
-Use an executable built with patches through 0011. The following settings apply to the current PowerShell session. To select another Strata build, pass its path via `-StrataExe`.
+Both `serve_512k` and `serve_1m` enable `GLIMMER_S1_LUT=1`, `GLIMMER_S2_PAIR=1`, `GLIMMER_S4_GLOBAL=1`, and `GLIMMER_M1_POOL=1` by default (with automatic safe fallback whenever a precondition is not met). You can disable all four or override individual flags:
 
 ```powershell
-$env:GLIMMER_M1_POOL = '1'
-$env:GLIMMER_S1_LUT = '1'
-$env:GLIMMER_S2_PAIR = '1'
-$env:GLIMMER_S4_GLOBAL = '1'
-.\serve_1m.ps1 -PrefillChunk 512
+# Default launch (S1/S2/S4/M1 all ON automatically; 1M defaults to chunk=512)
+.\serve_1m.ps1
+
+# Disable all four SM120 optimizations
+.\serve_1m.ps1 -NoSm120Opt
+
+# Override a single flag (launchers honor pre-set environment variables)
+$env:GLIMMER_S2_PAIR = '0'
+.\serve_512k.ps1
 ```
 
 Look for `[m1] pooled target weights` at startup. Unsupported configurations or insufficient memory for the pool log `[m1] inactive` and use the original allocator. Prefix reuse and progress callbacks can bypass S2. Check the actual `[s2] mode=1 pairs=` count at shutdown. The [V9/V5 integration test](tests/m1_weight_pool.py) compares teacher-forced results and DFlash generation with the pool off and on, and checks fallback at 512K.
