@@ -33,6 +33,8 @@ param(
     [string]$Kv = "auto",
     [int]$PrefillChunk = 0,
     [int]$Parallel = 1,
+    [ValidateSet("", "pastree", "chain")]
+    [string]$DraftTree = "",
 
     [ValidateSet("low", "medium", "high", "xhigh")]
     [string]$ReasoningEffort = "xhigh",
@@ -284,6 +286,17 @@ $CtxLabel = if ($Ctx -ge 1048576) { "1M" } elseif ($Ctx -ge 524288) { "512K" } e
 # Engine: Strata (Blackwell 1M 13/13 GPU Zero-Spill)
 # ==============================================================================
 if ($Engine -eq "strata") {
+    $draftTreeEffective = if ($DraftTree) {
+        $DraftTree.ToLowerInvariant()
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:GLIMMER_DRAFT_TREE)) {
+        switch ($env:GLIMMER_DRAFT_TREE.Trim().ToLowerInvariant()) {
+            { $_ -in @("0", "off", "false", "chain") } { "chain" }
+            default { "pastree" }
+        }
+    } else {
+        "pastree"
+    }
+
     $SpillDir = Join-Path $BuildDir "strata_kv_spill"
     $EngineArgs = @(
         "--model", $ResolvedModel,
@@ -303,7 +316,7 @@ if ($Engine -eq "strata") {
         $EngineArgs += @("--mmproj", $ResolvedMmproj, "--vision-mode", "cpu")
     }
     if ($HasDraft) {
-        $EngineArgs += @("--draft", $ResolvedDraft)
+        $EngineArgs += @("--draft", $ResolvedDraft, "--draft-tree", $draftTreeEffective)
     }
     if ($ResolvedDiskCache) {
         $EngineArgs += @(
@@ -395,7 +408,7 @@ if ($Engine -eq "strata") {
         $CfgObj["glimmer_draft"] = $ResolvedDraft
     }
 
-    $draftLabel  = if ($HasDraft)  { Split-Path -Leaf $ResolvedDraft }  else { "OFF" }
+    $draftLabel  = if ($HasDraft)  { "$(Split-Path -Leaf $ResolvedDraft) (tree=$draftTreeEffective)" }  else { "OFF" }
     $visionLabel = if ($HasVision) { "$(Split-Path -Leaf $ResolvedMmproj) (CPU, 0 VRAM)" } else { "OFF" }
     $cacheLabel  = if ($ResolvedDiskCache) {
         $retText = if ($CacheRetentionDays -gt 0) { "${CacheRetentionDays}d auto-purge" } else { "no expiry" }

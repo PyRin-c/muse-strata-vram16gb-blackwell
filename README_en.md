@@ -16,7 +16,7 @@ Two ready-to-use root launchers are provided for both Windows and Linux — **51
 
 - **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). With v9 and default-ON SM120 optimizations (`S1/S2/S4`): `11.08 GiB` elastic-64K startup / `12.65 GiB` full pre-alloc (`-330 MiB` vs V5), reaching `3,836 pp/s` @ 128K and `2,794 pp/s` @ 256K.
 - **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`) + SM120 weight pooling (`M1`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; v9 elastic-64K `10.68 GiB` / full pre-alloc `13.22 GiB`; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
-- **Shared Defaults (All ON out of the box)**: **SM120 Optimizations (`S1`/`S2`/`S4`/`M1`, auto-guarded fallback; disable via `-NoSm120Opt` / `--no-sm120-opt`)**, **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
+- **Shared Defaults (All ON out of the box)**: **SM120 Optimizations (`S1`/`S2`/`S4`/`M1`, auto-guarded fallback; disable via `-NoSm120Opt` / `--no-sm120-opt`)**, **PASTree-16 Tree Speculative Verification (`--draft-tree pastree` default ON; pass `-DraftTree chain` / `--draft-tree chain` for linear chain)**, **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
@@ -61,13 +61,15 @@ chmod +x ./serve_512k.sh ./serve_1m.sh ./stop_server.sh
 
 ### 1. Default Companion `muse-glimmer-1.5-pyrin-custom-v9` (`9.950 GB` / `8.550 GiB` GPU weights)
 
-Measured on Windows 11 x64, RTX 5080 16 GB, patches `0001–0011`, Meta DFlash-2 (`Q4_K`, `--host-selector 1`), 50-layer CPU Vision (`Q8_0`), `--kv-swa q8_0 --suffix 1`:
+Measured on Windows 11 x64, RTX 5080 16 GB, patches `0001–0012`, Meta DFlash-2 (`Q4_K`, `--host-selector 1`), 50-layer CPU Vision (`Q8_0`), `--kv-swa q8_0 --suffix 1`:
 
 | Mode / Workload | Engine VRAM (`device`) | `nvidia-smi` / Peak | Prefill | Decode / Notes |
 |---|---:|---:|---:|---|
-| **`serve_512k` Startup (Elastic-64K / Full Pre-Alloc)** | **`11.08 / 12.65 GiB`** | `1,463 / 440 MiB` free | — | `13/13` GPU, `0.0 MiB` spill, `gpu_emb=1` |
-| **`serve_1m` + `M1/S1/S2/S4` Startup (Elastic-64K / Full)** | **`10.68 / 13.22 GiB`** | **`2,570` / `456 MiB`** free | — | `M1` weight pool saves `-320 MiB` driver overhead (`13/13` zero-spill) |
-| **`serve_512k` + `S1/S2/S4` (16K / 64K / 128K / 256K JA)** | `11.08 GiB` | Peak `14,889 MiB` | **`5,950 / 4,783 / 3,836 / 2,794 pp/s`** | `83.7 / 58.8 / 59.2 / 65.2 t/s` (`+20–30%` prefill vs default) |
+| **`serve_512k` Startup (Elastic-64K / Full Pre-Alloc)** | **`11.09 / 12.65 GiB`** | `1,463 / 440 MiB` free | — | `13/13` GPU, `0.0 MiB` spill, PASTree Shadow KV `+0.38 MiB` |
+| **`serve_1m` + `M1/S1/S2/S4` Startup (Elastic-64K / Full)** | **`10.68 / 13.22 GiB`** | **`2,570` / `456 MiB`** free | — | `M1` weight pool saves `-320 MiB` (`13/13` zero-spill, Shadow KV `+0.37 MiB`) |
+| **PASTree-16 vs Chain (512K `nvfp4`: Python `T=0` / C++ `T=1`)** | `+0.38 MiB` | — | — | **`107.7 → 167.6 t/s (+55.7%)`** / **`91.6 → 145.6 t/s (+58.9%)`** (direct: `204.6 / 187.4 t/s`) |
+| **PASTree-16 vs Chain (JA Prose `T=0.7` w/ penalty / 16K JA)** | `+0.38 MiB` | — | — | **`55.6 → 79.5 t/s (+42.9%)`** / **`75.5 → 92.9 t/s (+23.0%)`** (1M Python: `127.8 → 174.0 t/s`) |
+| **`serve_512k` + `S1/S2/S4` (16K / 64K / 128K / 256K JA, Chain)** | `11.08 GiB` | Peak `14,889 MiB` | **`5,950 / 4,783 / 3,836 / 2,794 pp/s`** | `83.7 / 58.8 / 59.2 / 65.2 t/s` (`+20–30%` prefill vs default) |
 | **`serve_1m` + `M1/S1/S2/S4` (16K / 128K / 256K, `nvfp4_v2`)** | `10.68 GiB` | Peak **`13,934 MiB`** | **`5,132 / 3,479 / 2,515 pp/s`** | `64.5 / 63.1 / 50.4 t/s` (`2,044 MiB` free at 256K) |
 | **vs V5 Head-to-Head (EN 16K / Code 16K / EN 128K)** | `-0.33 GiB` lighter | — | `6,063 / 6,086 / 3,868 pp/s` | **`115.7 / 86.4 / 91.5 t/s`** (`+3.6% / +8.8% / +5.1%` vs V5) |
 | **vs V5 High-Accept Decode (16K / 32K)** | `-0.33 GiB` lighter | — | `6,048 / 5,636 pp/s` | **`336.3 / 288.3 t/s`** (`+6.4% / +10.5%` vs V5 `315.9 / 261.0`) |
@@ -107,7 +109,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0011)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0012)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -134,6 +136,7 @@ muse-strata-vram16gb-blackwell/
 9. **`0009-glimmer-s2-paired-prefill.patch`** — Set `GLIMMER_S2_PAIR=1` alongside S1 to reuse converted weights across adjacent full V9/V5 chunks of 512 or 1024 tokens. Enabled by default in `serve_512k` / `serve_1m` (opt-in when invoking `strata-glimmer` directly). Covers cold requests such as `--serve-stdio` with `reuse=false` and teacher forcing; chunks touching the final 2048 tokens, prefix reuse and generation with progress callbacks retain the original path. For comparisons, `0` selects S1 with the same buffer layout and `2` schedules pairs without sharing weights.
 10. **`0010-glimmer-s4-global-pair-max.patch`** — `GLIMMER_S4_GLOBAL=1` double-buffers K/V and reduces FP16 score maxima in SM120 Global Attention. Enabled by default in `serve_512k` / `serve_1m` (disabled by default when invoking `strata-glimmer` directly). Requires contiguous staged FP16 KV, full 128-row Q tiles, 64-token alignment of the start and KV ranges, and 96 KiB of dynamic shared memory. Other calls retain the original path. S3 is optional. The `[s4]` line at shutdown counts launches and fallbacks. The [CUDA regression test](tests/s4_global.cu) checks boundary cases and intermediate state.
 11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` allocates the quantized matrices of all 52 V9/V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Enabled by default in `serve_1m` / `serve_512k` and auto-guards to `[m1] inactive` at `<=512K` (off by default when invoking `strata-glimmer` directly).
+12. **`0012-glimmer-pastree16.patch`** — Training-free pair-scored tree speculative decoding **PASTree-16** for Meta DFlash-2 (adapting and extending the PASTree-16 tree formulation from [`alesha-pro/Tundra`](https://github.com/alesha-pro/Tundra), MIT, for SM120 / NVFP4 / 1M context). Includes an on-demand `<= 240`-dot Host selector (`--host-selector 1`) and bit-identical single-CTA 16-warp SM120 GPU selector (`--host-selector 0`), pooled 52-layer Shadow KV (`+0.37–0.38 MiB` VRAM across all 5 KV formats `fp16`/`q8_0`/`q4_1`/`nvfp4`/`nvfp4_v2`), `pos0 + depth[row]` SWA/RoPE positioning, `top_k`/`top_p`/`min_p` filtered + ancestor-masked repetition-penalty `T > 0` `Exp-Race` verification, dedicated Tree CUDA Graphs, and Suffix cooperation. Enabled by default in both `strata-glimmer` and `serve_512k` / `serve_1m` (switchable via `-DraftTree chain` / `--draft-tree chain` / `GLIMMER_DRAFT_TREE=chain`; auto-falls back safely when preconditions are not met). Verified by [host invariants test](tests/pastree16_host_test.cpp), [SM120 CUDA kernel test](tests/pastree16.cu), and [V9 ABBA benchmark](tests/pastree16_model_ab.py).
 
 #### Controlling SM120 Optimizations (`S1`/`S2`/`S4`/`M1`)
 
