@@ -15,7 +15,7 @@
 ルート直下に **512K 用（[`serve_512k.ps1`](serve_512k.ps1) / [`serve_512k.sh`](serve_512k.sh)・推奨）** と **1M 用（[`serve_1m.ps1`](serve_1m.ps1) / [`serve_1m.sh`](serve_1m.sh)）** の 2 種類のフルキット起動スクリプトを用意しています。パッチ適用・ビルド・モデル取得・OpenAI 互換サーバー起動まで一気通貫で実行できます。
 
 - **`serve_512k`** (`524,288`・**推奨**): `--kv nvfp4 --prefill-chunk 1024`（従来そのまま無影響）。v9 併用時は Elastic-64K 起動 `11.08 GiB` / フル事前確保 `12.65 GiB`（V5 比 `-330 MiB`）、既定 ON の SM120 最適化（`S1/S2/S4`）により 128K Prefill `3,836 pp/s`・256K `2,794 pp/s` を達成します。
-- **`serve_1m`** (`1,048,576`): パッチ `0007` の非対称 KV（**`--kv nvfp4_v2`**、`K=NVFP4` / `V=2-bit block-128`）＋`> 512K` 専用省メモリ設定＋SM120 一括確保（`M1`）を自動適用し、**16 GB VRAM 単体でフル 1M＋Meta DFlash-2＋50 層 CPU Vision の全乗せ常駐（`13/13` GPU・スピル `0.0 MiB`、v9 Elastic-64K `10.68 GiB`・フル事前確保 `13.22 GiB`）** に対応（Prefill 最速重視の場合は `-NoDraft -Kv nvfp4 -PrefillChunk 1024` も選択可能）
+- **`serve_1m`** (`1,048,576`) の既定値は **`--prefill-chunk 512`** です。VS Code の `1m-nodraft`（`-NoDraft -Kv nvfp4`）も同じチャンク長を使います。通常構成ではパッチ `0007` の非対称 KV（`--kv nvfp4_v2`、`K=NVFP4` / `V=2-bit block-128`）、`> 512K` 専用省メモリ設定、SM120 一括確保（`M1`）を自動適用し、**16 GB VRAM 単体でフル 1M＋Meta DFlash-2＋50 層 CPU Vision の全乗せ常駐（`13/13` GPU・スピル `0.0 MiB`、v9 Elastic-64K `10.68 GiB`・フル事前確保 `13.22 GiB`）** に対応します。
 - **共通デフォルト設定**: **SM120 最適化（`S1`/`S2`/`S4`/`M1`・対応環境でネイティブ NVFP4、非対応時は自動フォールバック・無効化は `-NoSm120Opt` / `--no-sm120-opt`）**・**PASTree-16 木構造投機デコード（`--draft-tree pastree` 既定 ON、従来直列は `-DraftTree chain` / `--draft-tree chain`）**・**SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
 - **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
