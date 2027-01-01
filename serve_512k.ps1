@@ -7,6 +7,7 @@
 .EXAMPLE
     .\serve_512k.ps1 -Build -Download
     .\serve_512k.ps1
+    .\serve_512k.ps1 -NoNvfp4Attn  # Disable native NVFP4 prefill (default on for supported SM120 configurations)
     .\serve_512k.ps1 -NoDiskCache -Port 8080
 #>
 $ErrorActionPreference = "Stop"

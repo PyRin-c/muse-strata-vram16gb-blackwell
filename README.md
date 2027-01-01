@@ -16,7 +16,7 @@
 
 - **`serve_512k`** (`524,288`・**推奨**): `--kv nvfp4 --prefill-chunk 1024`（従来そのまま無影響）。v9 併用時は Elastic-64K 起動 `11.08 GiB` / フル事前確保 `12.65 GiB`（V5 比 `-330 MiB`）、既定 ON の SM120 最適化（`S1/S2/S4`）により 128K Prefill `3,836 pp/s`・256K `2,794 pp/s` を達成します。
 - **`serve_1m`** (`1,048,576`): パッチ `0007` の非対称 KV（**`--kv nvfp4_v2`**、`K=NVFP4` / `V=2-bit block-128`）＋`> 512K` 専用省メモリ設定＋SM120 一括確保（`M1`）を自動適用し、**16 GB VRAM 単体でフル 1M＋Meta DFlash-2＋50 層 CPU Vision の全乗せ常駐（`13/13` GPU・スピル `0.0 MiB`、v9 Elastic-64K `10.68 GiB`・フル事前確保 `13.22 GiB`）** に対応（Prefill 最速重視の場合は `-NoDraft -Kv nvfp4 -PrefillChunk 1024` も選択可能）
-- **共通デフォルト設定**: **SM120 最適化（`S1`/`S2`/`S4`/`M1`、非対応時は自動フォールバック・無効化は `-NoSm120Opt` / `--no-sm120-opt`）**・**PASTree-16 木構造投機デコード（`--draft-tree pastree` 既定 ON、従来直列は `-DraftTree chain` / `--draft-tree chain`）**・**SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
+- **共通デフォルト設定**: **SM120 最適化（`S1`/`S2`/`S4`/`M1`・対応環境でネイティブ NVFP4、非対応時は自動フォールバック・無効化は `-NoSm120Opt` / `--no-sm120-opt`）**・**PASTree-16 木構造投機デコード（`--draft-tree pastree` 既定 ON、従来直列は `-DraftTree chain` / `--draft-tree chain`）**・**SSD 永続 KV キャッシュ自動 ON**（`./kv_cache`, 最大 `10 GiB`, 最小 `1,024 tok`, `7 日` 自動期限パージ）・`reasoning_effort = xhigh`・Meta DFlash-2 (`--host-selector 1`) ＋ Suffix・50 層無劣化 CPU Vision（VRAM 0）
 - **安全停止**: ルート直下の **`stop_server.ps1` / `stop_server.sh`**（当リポジトリのサーバーのみ `/unload?wait=1` → クリーン終了＆VRAM 解放）または端末で `Ctrl + C`
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
@@ -109,7 +109,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # 無改変 upstream サブモジュール (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # 無改変 upstream サブモジュール (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0012)
+│   ├── strata/          # Strata 向け連番パッチ (series.txt, 0001–0013)
 │   └── llama.cpp/       # llama.cpp 向け連番パッチ (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Windows 共通起動本体
@@ -138,13 +138,24 @@ muse-strata-vram16gb-blackwell/
 11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` で V9/V5 本体 52 層の量子化行列を GPU に一括確保します。個別確保時の端数を削減し、元の重みと KV 形式を保ちます。SM120 単機、単一スロット、512K 超、`nvfp4_v2`、CPU FFN なしが対象です。行列は 256 バイト境界に配置し、独立した領域を必要とする IQ 再パックは対象外にします。`serve_1m` / `serve_512k` ランチャーでは既定 ON で、`<=512K` 時は自動ガードにより `[m1] inactive` へフォールバックします（エンジン単体直起動時は既定無効）。
 12. **`0012-glimmer-pastree16.patch`** — Meta DFlash-2 向け追加学習不要のペアスコア木構造投機デコード **PASTree-16**（[`alesha-pro/Tundra`](https://github.com/alesha-pro/Tundra) MIT の木定式化を SM120 / NVFP4 / 1M 向けに再設計・拡張）。オンデマンド `<= 240` 内積 Host セレクタ（`--host-selector 1`）と単一 CTA 16-warp GPU セレクタ（`--host-selector 0`、100% ビット一致）、52 層一括確保 Shadow KV（追加 VRAM `0.37–0.38 MiB`、全 5 種 KV `fp16`/`q8_0`/`q4_1`/`nvfp4`/`nvfp4_v2` 対応）、`pos0 + depth[row]` SWA/RoPE、`top_k`/`top_p`/`min_p` フィルタ＋祖先マスク対応反復ペナルティ併用 `T > 0` `Exp-Race` 検証、専用 Tree CUDA Graph、Suffix 協調に対応します。エンジンおよび `serve_512k` / `serve_1m` で既定 ON（`-DraftTree chain` / `--draft-tree chain` / `GLIMMER_DRAFT_TREE=chain` で従来直列へ切替可、非対応構成は自動フォールバック）。[ホスト検証](tests/pastree16_host_test.cpp)・[SM120 CUDA テスト](tests/pastree16.cu)・[実モデル ABBA ベンチ](tests/pastree16_model_ab.py) を同梱します。
 
-#### SM120 最適化（`S1`/`S2`/`S4`/`M1`）の制御とログ確認
+13. **`0013-sm120a-nvfp4-global-auto.patch`** — 対応する Blackwell GPU（SM120）では、入力長にかかわらずテキストの Global Prefill にネイティブ NVFP4 を既定で使います。会話が 128K を超えても処理方式は変わりません。[通常起動の試験結果](tests/nvfp4_attention/AUTO_RESULTS.md)
 
-`serve_512k`・`serve_1m` ともに既定で `GLIMMER_S1_LUT=1`・`GLIMMER_S2_PAIR=1`・`GLIMMER_S4_GLOBAL=1`・`GLIMMER_M1_POOL=1` を有効化して起動します（`serve_1m` の既定チャンクは `512`）。個別の上書きや一括無効化も可能です。
+#### ネイティブ NVFP4 Attention の動作条件とキャッシュ
+
+CUDA 12.8 以降で `120a` のみを指定してビルドした Strata が対象です。既存の実行ファイルにはパッチ 0013 を適用した再ビルドが必要です。単一 GPU・単一スロット、全 Global KV が GPU 上の `nvfp4` / `nvfp4_v2`、チャンク 512 / 1,024 などの条件を満たすと有効になります。先頭 1,024 トークン、端数、SWA、画像入力、生成、投機検証には従来の経路を使います。KV の保存形式は変わりません。
+
+起動ログの `[nvfp4-attn] auto ready=1` は利用可能な状態です。リクエストごとの `policy=native` と `calls` で適用状況を確認できます。短い入力やキャッシュ再利用で対象チャンクがなければ `calls=0` になります。量子化で回答が変わる場合があります。アップデート後、従来方式で作成した KV キャッシュは初回の入力時に再計算します。手動削除は不要です。両方式のファイルは同じ SSD 容量枠を共有します。ネイティブ版のセッションを復元するには対応エンジンで機能を有効にしてください。
+
+#### SM120 最適化の制御とログ確認
+
+`serve_512k`・`serve_1m` ともに既定で `GLIMMER_S1_LUT=1`・`GLIMMER_S2_PAIR=1`・`GLIMMER_S4_GLOBAL=1`・`GLIMMER_M1_POOL=1`・`GLIMMER_NVFP4_ATTN=1` を設定します。ネイティブ NVFP4 だけを止めるには `-NoNvfp4Attn` / `--no-nvfp4-attn` または `GLIMMER_NVFP4_ATTN=0` を指定します。エンジンを直接起動した場合も対応環境では既定で有効です。
 
 ```powershell
-# 既定起動（S1/S2/S4/M1 すべて自動 ON・非対応条件は安全フォールバック）
+# 既定起動
 .\serve_1m.ps1
+
+# ネイティブ NVFP4 Attention だけを無効にする
+.\serve_512k.ps1 -NoNvfp4Attn
 
 # 一括無効化したい場合
 .\serve_1m.ps1 -NoSm120Opt

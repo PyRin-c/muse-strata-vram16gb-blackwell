@@ -16,7 +16,7 @@ Two ready-to-use root launchers are provided for both Windows and Linux — **51
 
 - **`serve_512k`** (`524,288` — **Recommended**): Uses `--kv nvfp4 --prefill-chunk 1024` (100% untouched). With v9 and default-ON SM120 optimizations (`S1/S2/S4`): `11.08 GiB` elastic-64K startup / `12.65 GiB` full pre-alloc (`-330 MiB` vs V5), reaching `3,836 pp/s` @ 128K and `2,794 pp/s` @ 256K.
 - **`serve_1m`** (`1,048,576`): Automatically enables Patch `0007` asymmetric Global KV (**`--kv nvfp4_v2`**, `K=NVFP4` / `V=2-bit block-128`) + `>512K`-only workspace savings (`-1.15 GiB`) + SM120 weight pooling (`M1`), allowing **full 1M + Meta DFlash-2 + 50-layer CPU Vision** simultaneously in 16 GB VRAM (`13/13` GPU zero-spill; v9 elastic-64K `10.68 GiB` / full pre-alloc `13.22 GiB`; pass `-NoDraft -Kv nvfp4 -PrefillChunk 1024` if maximum 1M prefill speed is preferred)
-- **Shared Defaults (All ON out of the box)**: **SM120 Optimizations (`S1`/`S2`/`S4`/`M1`, auto-guarded fallback; disable via `-NoSm120Opt` / `--no-sm120-opt`)**, **PASTree-16 Tree Speculative Verification (`--draft-tree pastree` default ON; pass `-DraftTree chain` / `--draft-tree chain` for linear chain)**, **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
+- **Shared Defaults (All ON out of the box)**: **SM120 Optimizations (`S1`/`S2`/`S4`/`M1` and native NVFP4 on supported hardware, auto-guarded fallback; disable via `-NoSm120Opt` / `--no-sm120-opt`)**, **PASTree-16 Tree Speculative Verification (`--draft-tree pastree` default ON; pass `-DraftTree chain` / `--draft-tree chain` for linear chain)**, **SSD Persistent KV Cache** (`./kv_cache`, 10 GiB max, 1,024 min tokens, 7-day auto-purge), `reasoning_effort = xhigh`, Meta DFlash-2 (`--host-selector 1`) + Suffix, and 50-layer lossless CPU Vision (0 VRAM)
 - **Clean Shutdown**: Run **`stop_server.ps1` / `stop_server.sh`** (gracefully calls `/unload?wait=1` and stops only this repository's server processes) or press `Ctrl + C` in the terminal
 
 ### Windows (PowerShell / CUDA 12.8+ / Visual Studio 2022)
@@ -109,7 +109,7 @@ muse-strata-vram16gb-blackwell/
 │   ├── Strata/          # Pure upstream submodule (Niko1221/Strata @ v0.2.44 / 464a7bde8)
 │   └── llama.cpp/       # Pure upstream submodule (ggml-org/llama.cpp @ 3aac6b710)
 ├── patches/
-│   ├── strata/          # Ordered patch series (series.txt, 0001-0012)
+│   ├── strata/          # Ordered patch series (series.txt, 0001-0013)
 │   └── llama.cpp/       # Ordered patch series (series.txt, 0001)
 ├── scripts/
 │   ├── serve_core.ps1   # Shared Windows launcher implementation
@@ -138,15 +138,26 @@ muse-strata-vram16gb-blackwell/
 11. **`0011-glimmer-m1-weight-pool.patch`** — `GLIMMER_M1_POOL=1` allocates the quantized matrices of all 52 V9/V5 target layers in one GPU allocation. This reduces per-allocation padding and preserves the original weights and KV formats. It requires one SM120 GPU, one slot, context above 512K, `nvfp4_v2`, and no CPU FFN. The 256-byte aligned matrix views are excluded from IQ repacking that requires independent allocations. Enabled by default in `serve_1m` / `serve_512k` and auto-guards to `[m1] inactive` at `<=512K` (off by default when invoking `strata-glimmer` directly).
 12. **`0012-glimmer-pastree16.patch`** — Training-free pair-scored tree speculative decoding **PASTree-16** for Meta DFlash-2 (adapting and extending the PASTree-16 tree formulation from [`alesha-pro/Tundra`](https://github.com/alesha-pro/Tundra), MIT, for SM120 / NVFP4 / 1M context). Includes an on-demand `<= 240`-dot Host selector (`--host-selector 1`) and bit-identical single-CTA 16-warp SM120 GPU selector (`--host-selector 0`), pooled 52-layer Shadow KV (`+0.37–0.38 MiB` VRAM across all 5 KV formats `fp16`/`q8_0`/`q4_1`/`nvfp4`/`nvfp4_v2`), `pos0 + depth[row]` SWA/RoPE positioning, `top_k`/`top_p`/`min_p` filtered + ancestor-masked repetition-penalty `T > 0` `Exp-Race` verification, dedicated Tree CUDA Graphs, and Suffix cooperation. Enabled by default in both `strata-glimmer` and `serve_512k` / `serve_1m` (switchable via `-DraftTree chain` / `--draft-tree chain` / `GLIMMER_DRAFT_TREE=chain`; auto-falls back safely when preconditions are not met). Verified by [host invariants test](tests/pastree16_host_test.cpp), [SM120 CUDA kernel test](tests/pastree16.cu), and [V9 ABBA benchmark](tests/pastree16_model_ab.py).
 
-#### Controlling SM120 Optimizations (`S1`/`S2`/`S4`/`M1`)
+13. **`0013-sm120a-nvfp4-global-auto.patch`** — On supported Blackwell GPUs (SM120), text requests default to native NVFP4 for eligible Global Attention prefill chunks at any prompt length. Crossing 128K keeps the same cache policy. [Launcher tests](tests/nvfp4_attention/AUTO_RESULTS.md)
 
-Both `serve_512k` and `serve_1m` enable `GLIMMER_S1_LUT=1`, `GLIMMER_S2_PAIR=1`, `GLIMMER_S4_GLOBAL=1`, and `GLIMMER_M1_POOL=1` by default (with automatic safe fallback whenever a precondition is not met). You can disable all four or override individual flags:
+#### Native NVFP4 attention and cache reuse
+
+Rebuild Strata with patch 0013, CUDA 12.8 or later and the single architecture `120a`. Requirements include one GPU, one slot, all Global KV on device in `nvfp4` or `nvfp4_v2` and a prefill chunk of 512 or 1,024. The first 1,024 tokens, incomplete chunks, SWA, images, decoding, and speculative verification retain their existing paths. The KV data layout stays the same.
+
+Look for `[nvfp4-attn] auto ready=1` at startup. Each request logs its policy and the number of native calls. A short prompt or cache hit can leave `calls=0` even with `policy=native`. Quantization can change the answer. After upgrading, prompts previously cached with the original attention path are recomputed on first use. The two modes share the SSD quota. No manual cleanup is needed. Restoring a native session requires a compatible engine with the feature enabled.
+
+#### Controlling SM120 optimizations
+
+Both `serve_512k` and `serve_1m` enable `GLIMMER_S1_LUT=1`, `GLIMMER_S2_PAIR=1`, `GLIMMER_S4_GLOBAL=1`, `GLIMMER_M1_POOL=1`, and `GLIMMER_NVFP4_ATTN=1` by default. Use `-NoNvfp4Attn`, `--no-nvfp4-attn` or `GLIMMER_NVFP4_ATTN=0` to disable just the new path. Direct engine invocations also enable native attention by default on supported configurations.
 
 ```powershell
-# Default launch (S1/S2/S4/M1 all ON automatically; 1M defaults to chunk=512)
+# Default launch
 .\serve_1m.ps1
 
-# Disable all four SM120 optimizations
+# Disable only native NVFP4 attention
+.\serve_512k.ps1 -NoNvfp4Attn
+
+# Disable the SM120 optimizations
 .\serve_1m.ps1 -NoSm120Opt
 
 # Override a single flag (launchers honor pre-set environment variables)

@@ -11,3 +11,4 @@
 0010-glimmer-s4-global-pair-max.patch
 0011-glimmer-m1-weight-pool.patch
 0012-glimmer-pastree16.patch
+0013-sm120a-nvfp4-global-auto.patch

@@ -58,6 +58,7 @@ param(
     [switch]$NoSuffix,
     [switch]$NoElastic,
     [switch]$NoSm120Opt,
+    [switch]$NoNvfp4Attn,
     [switch]$RawEngine,
     [switch]$DryRun
 )
@@ -329,14 +330,14 @@ if ($Engine -eq "strata") {
         $EngineArgs += @("--parallel", "$Parallel")
     }
 
-    # Blackwell SM120 opt-in optimizations (patches 0008-0011):
+    # Blackwell SM120 optimizations (patches 0008-0011, 0013):
     # Enable by default in the launcher while honoring explicit caller overrides.
     # Each patch safely falls back to the baseline path when preconditions are not met
     # (e.g., M1 is automatically inactive at <=512K; S2 falls back on cache reuse/progress).
-    $Sm120EnvNames = @("GLIMMER_S1_LUT", "GLIMMER_S2_PAIR", "GLIMMER_S4_GLOBAL", "GLIMMER_M1_POOL")
+    $Sm120EnvNames = @("GLIMMER_S1_LUT", "GLIMMER_S2_PAIR", "GLIMMER_S4_GLOBAL", "GLIMMER_M1_POOL", "GLIMMER_NVFP4_ATTN")
     $Sm120Env = [ordered]@{}
     foreach ($envName in $Sm120EnvNames) {
-        if ($NoSm120Opt) {
+        if ($NoSm120Opt -or ($NoNvfp4Attn -and $envName -eq "GLIMMER_NVFP4_ATTN")) {
             $Sm120Env[$envName] = "0"
         } else {
             $existingVal = [Environment]::GetEnvironmentVariable($envName, "Process")
@@ -346,7 +347,7 @@ if ($Engine -eq "strata") {
     $sm120Label = if ($NoSm120Opt) {
         "OFF (-NoSm120Opt)"
     } else {
-        "S1=$($Sm120Env['GLIMMER_S1_LUT']) S2=$($Sm120Env['GLIMMER_S2_PAIR']) S4=$($Sm120Env['GLIMMER_S4_GLOBAL']) M1=$($Sm120Env['GLIMMER_M1_POOL']) (auto-guard)"
+        "S1=$($Sm120Env['GLIMMER_S1_LUT']) S2=$($Sm120Env['GLIMMER_S2_PAIR']) S4=$($Sm120Env['GLIMMER_S4_GLOBAL']) M1=$($Sm120Env['GLIMMER_M1_POOL']) NVFP4-attn=$($Sm120Env['GLIMMER_NVFP4_ATTN']) (auto-guard)"
     }
 
     if ($RawEngine) {

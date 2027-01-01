@@ -1,0 +1,735 @@
+diff --git a/engine/src/glimmer/CMakeLists.txt b/engine/src/glimmer/CMakeLists.txt
+--- a/engine/src/glimmer/CMakeLists.txt
++++ b/engine/src/glimmer/CMakeLists.txt
+@@ -460,6 +460,12 @@
+     set_target_properties(strata-glimmer PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+   endif()
+ endif()
++# NVFP4 block-scaled MMA requires the architecture-specific SM120a ISA.
++# Leave multi-arch, older CUDA and non-CUDA builds on the existing kernels.
++if(NOT STRATA_ENABLE_HIP AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8
++   AND CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
++  target_compile_definitions(strata-glimmer PRIVATE GLIMMER_SM120A_ATTN=1)
++endif()
+ target_include_directories(strata-glimmer PRIVATE ${_glimmer_includes})
+ target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}")
+ if(STRATA_ENABLE_HIP)
+diff --git a/engine/src/glimmer/glimmer_disk_cache.hpp b/engine/src/glimmer/glimmer_disk_cache.hpp
+--- a/engine/src/glimmer/glimmer_disk_cache.hpp
++++ b/engine/src/glimmer/glimmer_disk_cache.hpp
+@@ -33,6 +33,9 @@
+ inline constexpr uint64_t kDiskKvFooterMagic = 0x31444E45564B4D47ULL; // "GMKVEND1"
+ inline constexpr uint32_t kDiskKvVersion     = 1u;
+ inline constexpr uint32_t kDiskKvFlagDraft   = 1u << 0;
++
++// Keep the file layout. Older engines reject the new flag on approximate snapshots.
++inline constexpr uint32_t kDiskKvFlagNativeFp4 = 1u << 1;
+
+ struct DiskKvHeader {
+     uint64_t magic = kDiskKvMagic;
+@@ -156,6 +159,10 @@
+         reason = "session file belongs to a different model";
+         return false;
+     }
++    if ((file_hdr.flags ^ cur_tmpl.flags) & kDiskKvFlagNativeFp4) {
++        reason = "session file attention mode does not match current engine";
++        return false;
++    }
+     if (file_hdr.flags != cur_tmpl.flags || file_hdr.draft_fingerprint != cur_tmpl.draft_fingerprint) {
+         reason = "session file draft configuration does not match current engine";
+         return false;
+@@ -245,6 +252,7 @@
+ }
+
+ struct DiskKvEntry {
++    bool native_fp4 = false;
+     std::filesystem::path path;
+     std::vector<int32_t> tokens;
+     int64_t target_swa_oldest = 0;
+@@ -331,7 +339,12 @@
+             if (!f) continue;
+
+             std::string why;
+-            if (!disk_kv_headers_compatible(hdr, tmpl, max_ctx, why)) continue;
++            // Index both modes in the same LRU. Reuse is filtered by the incoming
++            // request's mode below, before comparing the prefix or loading any KV.
++            const bool native = (hdr.flags & kDiskKvFlagNativeFp4) != 0;
++            auto expected = tmpl;
++            if (native) expected.flags |= kDiskKvFlagNativeFp4;
++            if (!disk_kv_headers_compatible(hdr, expected, max_ctx, why)) continue;
+
+             const uint64_t fsz = de.file_size(ec);
+             if (ec || fsz != disk_kv_expected_file_bytes(hdr)) continue;
+@@ -355,6 +368,7 @@
+
+             DiskKvEntry e;
+             e.path = p;
++            e.native_fp4 = native;
+             e.tokens = std::move(toks);
+             e.target_swa_oldest = hdr.target_swa_oldest;
+             e.draft_kv_oldest = hdr.draft_kv_oldest;
+@@ -372,13 +386,14 @@
+     }
+
+     // Longest usable prefix of `prompt_ids` already persisted on SSD (for deciding when to auto-save).
+-    int longest_backed_prefix(const std::vector<int32_t>& prompt_ids,
++    int longest_backed_prefix(const std::vector<int32_t>& prompt_ids, bool native,
+                               int target_sw_win, int target_swa_ring_cap,
+                               bool use_dflash, int draft_sw_win, int draft_block_size) const noexcept {
+         if (!enabled_ || entries_.empty() || prompt_ids.empty()) return 0;
+         const int n_prompt = static_cast<int>(prompt_ids.size());
+         int best = 0;
+         for (const auto& e : entries_) {
++            if (e.native_fp4 != native) continue;
+             const int lim = std::min(n_prompt, static_cast<int>(e.tokens.size()));
+             if (lim <= best) continue;
+             int m = 0;
+@@ -404,7 +419,7 @@
+     }
+
+     // Find best matching disk snapshot whose usable prefix strictly beats `min_match_exclusive`.
+-    bool find_best_match(const std::vector<int32_t>& prompt_ids,
++    bool find_best_match(const std::vector<int32_t>& prompt_ids, bool native,
+                          int min_match_exclusive,
+                          int target_sw_win, int target_swa_ring_cap,
+                          bool use_dflash, int draft_sw_win, int draft_block_size,
+@@ -420,6 +435,7 @@
+
+         for (size_t i = 0; i < entries_.size(); ++i) {
+             const auto& e = entries_[i];
++            if (e.native_fp4 != native) continue;
+             const int lim = std::min(n_prompt - 1, static_cast<int>(e.tokens.size()));
+             if (lim <= best_match) continue;
+
+@@ -456,9 +472,9 @@
+         return true;
+     }
+
+-    std::filesystem::path make_entry_path(uint64_t prompt_hash, int n_tokens) const {
++    std::filesystem::path make_entry_path(uint64_t prompt_hash, int n_tokens, bool native) const {
+         char buf[64];
+-        std::snprintf(buf, sizeof(buf), "glmkv_%016llx_%d.glmkv",
++        std::snprintf(buf, sizeof(buf), native ? "glmkv_fp4_%016llx_%d.glmkv" : "glmkv_%016llx_%d.glmkv",
+                       static_cast<unsigned long long>(prompt_hash), n_tokens);
+         return dir_ / buf;
+     }
+@@ -475,7 +491,7 @@
+         for (auto& old : entries_) {
+             if (old.path == entry.path) continue;
+             bool superseded = false;
+-            if (!old.tokens.empty() && old.tokens.size() <= entry.tokens.size()) {
++            if (old.native_fp4 == entry.native_fp4 && !old.tokens.empty() && old.tokens.size() <= entry.tokens.size()) {
+                 size_t m = 0;
+                 while (m < old.tokens.size() && old.tokens[m] == entry.tokens[m]) ++m;
+                 if (m == old.tokens.size()) {
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -22,6 +22,9 @@
+ #include "glimmer_dp4a_t16.cuh"
+ #include "glimmer_engine.hpp"
+ #include "glimmer_flash_attn_tc.cuh"
++#ifdef GLIMMER_SM120A_ATTN
++#include "glimmer_nvfp4_attn.cuh"
++#endif
+ #include "glimmer_fp4_tc.cuh"
+ #include "glimmer_host_pool.hpp"
+ #include "glimmer_iq_repack.cuh"
+@@ -1598,12 +1601,29 @@
+     int64_t draft_kv_oldest = 0;
+     int64_t draft_kv_valid_from = 0;
+
++    // Keep a single attention policy across text turns, even if a turn has
++    // no full tiles. Eligibility for each kernel launch is checked separately.
++    bool native_ready = false;
++    bool native_prefill = false;
++    bool cached_native = false;
++    int native_calls = 0;
++
++    struct NativePrefillScope {
++        Impl& engine;
++        NativePrefillScope(Impl& impl, bool enable) : engine(impl) {
++            engine.native_calls = 0;
++            engine.native_prefill = enable;
++        }
++        ~NativePrefillScope() { engine.native_prefill = false; }
++    };
++
+     // Persistent SSD KV prompt cache (.glmkv)
+     DiskKvCacheManager disk_cache;
+     uint64_t disk_model_fp = 0;
+     uint64_t disk_draft_fp = 0;
+     uint64_t last_disk_saved_hash = 0;
+     int last_disk_saved_tokens = 0;
++    bool last_disk_saved_native = false;
+
+     // Dual-GPU synchronization & staging
+     PinnedBuf<float> h_stage_res;
+@@ -1720,6 +1740,7 @@
+         h.magic = kDiskKvMagic;
+         h.version = kDiskKvVersion;
+         h.flags = model.df_cfg.enabled ? kDiskKvFlagDraft : 0u;
++        if (cached_native && n_tokens > 0) h.flags |= kDiskKvFlagNativeFp4;
+         h.model_fingerprint = disk_model_fp;
+         h.draft_fingerprint = disk_draft_fp;
+         h.n_layers = cfg.n_layers;
+@@ -1978,7 +1999,9 @@
+             return false;
+         }
+
+-        const DiskKvHeader tmpl = make_disk_header_template(hdr.n_tokens);
++        DiskKvHeader tmpl = make_disk_header_template(0);
++        const bool native = (hdr.flags & kDiskKvFlagNativeFp4) != 0;
++        if (native && native_ready) tmpl.flags |= kDiskKvFlagNativeFp4;
+         std::string why;
+         if (!disk_kv_headers_compatible(hdr, tmpl, max_ctx, why)) {
+             out_kind = "invalid";
+@@ -2103,6 +2126,7 @@
+             }
+         }
+
++        cached_native = native;
+         cached_prompt = std::move(loaded_tokens);
+         kv_valid_end = hdr.n_tokens;
+         target_swa_oldest = hdr.target_swa_oldest;
+@@ -2111,6 +2135,7 @@
+         kv_corrupted = false;
+         last_disk_saved_hash = hdr.prompt_hash;
+         last_disk_saved_tokens = hdr.n_tokens;
++        last_disk_saved_native = native;
+
+         out_tokens = hdr.n_tokens;
+         out_bytes = exp_fsz;
+@@ -2135,9 +2160,10 @@
+         }
+
+         const uint64_t phash = disk_kv_fnv1a_tokens(cached_prompt.data(), cached_prompt.size());
+-        if (phash == last_disk_saved_hash && n_tok == last_disk_saved_tokens) return;
+-
+-        const auto dst = disk_cache.make_entry_path(phash, n_tok);
++        if (phash == last_disk_saved_hash && n_tok == last_disk_saved_tokens &&
++            cached_native == last_disk_saved_native) return;
++
++        const auto dst = disk_cache.make_entry_path(phash, n_tok, cached_native);
+         int saved_tok = 0;
+         uint64_t saved_bytes = 0;
+         double saved_ms = 0.0;
+@@ -2149,6 +2175,7 @@
+         }
+
+         DiskKvEntry entry;
++        entry.native_fp4 = cached_native;
+         entry.path = dst;
+         entry.tokens = cached_prompt;
+         entry.target_swa_oldest = target_swa_oldest;
+@@ -2159,6 +2186,7 @@
+         disk_cache.register_saved(std::move(entry));
+         last_disk_saved_hash = phash;
+         last_disk_saved_tokens = n_tok;
++        last_disk_saved_native = cached_native;
+
+         std::fprintf(stderr,
+                      "[glimmer] disk-cache: saved %d tokens (%.1f MiB in %.1f ms; files=%zu, used=%.1f/%.0f MiB)\n",
+@@ -3567,6 +3595,22 @@
+                 std::fprintf(stderr,
+                              "[pastree] inactive: falling back to chain (requires DFlash-2 W=16, solo non-CPU-FFN, SM80+ Split-K TC)\n");
+             }
++        }
++
++        const char* native_opt = std::getenv("GLIMMER_NVFP4_ATTN");
++        if (!native_opt || !*native_opt || std::strcmp(native_opt, "1") == 0) {
++#ifdef GLIMMER_SM120A_ATTN
++            const auto& w = ws[0];
++            native_ready = model.num_gpus == 1 && w.sm_major == 12 && w.sm_minor == 0 &&
++                parallel_slots == 1 && !paged_batch_active && !has_cpu_ffn &&
++                cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128 &&
++                kv_resident_layers == n_global_layers &&
++                (kMaxChunk == 512 || kMaxChunk == 1024) &&
++                (int(global_kv_fmt) == fatc::kKvNvFp4 || int(global_kv_fmt) == fatc::kKvNvFp4V2) &&
++                w.branch && w.tile_deq_buf &&
++                w.tile_deq_pool_bytes >= native_fp4::scratch_bytes(32768, kMaxChunk);
++#endif
++            std::fprintf(stderr, "[nvfp4-attn] auto ready=%d\n", int(native_ready));
+         }
+
+         // 11b. Initialize persistent SSD KV cache index (C1 solo mode).
+@@ -6128,6 +6172,32 @@
+             // Only engage above 1024 active KV tokens (below that, direct BM=64 avoids extra staging traffic and doubles CTAs),
+             // and size staging to active end_tokens rather than full max_ctx.
+             const int end_tokens = std::min(max_ctx, std::max(cur_pos0 + T, T));
++#ifdef GLIMMER_SM120A_ATTN
++            // Only aligned complete tiles in eager, single-request Global prefill.
++            // The first 1024 tokens, SWA, tail, decode and speculative verification
++            // retain the old paths. KV stays in its original compressed layout.
++            if (native_prefill && !tree_mode && sw_win == 0 && T == kMaxChunk &&
++                cur_pos0 >= 0 && cur_pos0 % T == 0 && end_tokens == cur_pos0 + T &&
++                end_tokens > 1024 &&
++                (int(lfmt) == fatc::kKvNvFp4 || int(lfmt) == fatc::kKvNvFp4V2)) {
++                cudaStreamCaptureStatus status;
++                GLIMMER_CUDA_CHECK(cudaStreamIsCapturing(w.stream, &status));
++                if (status == cudaStreamCaptureStatusNone) {
++                    const int step = w.tile_deq_pool_bytes >= native_fp4::scratch_bytes(end_tokens, T)
++                        ? end_tokens : 32768;
++                    auto* tiles = reinterpret_cast<native_fp4::Tile*>(w.tile_deq_buf);
++                    for (int start = 0; start < end_tokens; start += step) {
++                        native_fp4::launch<false>(int(lfmt), static_cast<const uint8_t*>(ck_ptr),
++                            static_cast<const uint8_t*>(cv_ptr), tiles, w.q, w.attn_out,
++                            w.branch, w.branch + T * 32, T, cur_pos0,
++                            start, std::min(start + step, end_tokens), w.stream);
++                        GLIMMER_CUDA_CHECK(cudaGetLastError());
++                    }
++                    ++native_calls;
++                    return;
++                }
++            }
++#endif
+             const size_t stage_half_bytes =
+                 static_cast<size_t>(end_tokens) * static_cast<size_t>(cfg.n_kv) * static_cast<size_t>(cfg.head_dim) * sizeof(__half);
+             if (T > 64 && end_tokens > 1024 && sw_win == 0 && lfmt != kernels::KvCacheFmt::Fp16 &&
+@@ -9559,6 +9629,9 @@
+ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) const {
+     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
++    // Multimodal callers provide a prefix clamp. Never ingest an image into a
++    // text-only native cache, even when the expanded token prefix is identical.
++    if (impl_->cached_native && clamp_fn) return 0;
+     int matched = match_target_prefix_ids(
+         impl_->cached_prompt, expanded_ids,
+         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
+@@ -9653,6 +9726,7 @@
+     Impl::CacheInvalidateGuard inv_guard(impl_.get());
+     impl_->cached_prompt.clear();
+     if (pos0 == 0) {
++        impl_->cached_native = false;
+         impl_->release_solo_paged_slot0();
+         impl_->target_swa_oldest = 0;
+         impl_->draft_kv_oldest = 0;
+@@ -9703,6 +9777,7 @@
+     Impl::CacheInvalidateGuard inv_guard(impl_.get());
+     impl_->cached_prompt.clear();
+     if (pos0 == 0) {
++        impl_->cached_native = false;
+         impl_->release_solo_paged_slot0();
+         impl_->target_swa_oldest = 0;
+         impl_->draft_kv_oldest = 0;
+@@ -9852,6 +9927,7 @@
+
+     // Position 0: prefill prompt_ids, compute raw softcapped logits on the final prompt token (row L-1).
+     const int chunk_cap = impl_->solo_prefill_chunk_cap();
++    Impl::NativePrefillScope native_scope(*impl_, impl_->native_ready);
+     const bool pair_tf = impl_->s2_ready(chunk_cap);
+     for (int off = 0; off < n_prompt; off += chunk_cap) {
+         if(pair_tf && n_prompt-off >= 2*chunk_cap+2048){
+@@ -9931,8 +10007,9 @@
+     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
+     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+
++    const bool native = impl_->native_ready && pos0_override < 0 && cache_prefix_override == nullptr;
+     int cached = 0;
+-    if (pos0_override < 0 && reuse_prefix) {
++    if (pos0_override < 0 && reuse_prefix && native == impl_->cached_native) {
+         cached = match_cached_prefix(prompt_ids, true);
+     }
+     // Check persistent SSD KV cache when it offers a strictly longer valid prefix than live VRAM.
+@@ -9940,7 +10017,7 @@
+         std::filesystem::path disk_path;
+         int disk_match = 0;
+         if (impl_->disk_cache.find_best_match(
+-                prompt_ids, cached,
++                prompt_ids, native, cached,
+                 impl_->target_sw_win, impl_->target_swa_ring_cap,
+                 use_dflash, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
+                 disk_path, disk_match)) {
+@@ -9997,6 +10074,9 @@
+
+     Impl::CacheInvalidateGuard inv_guard(impl_.get());
+
++    Impl::NativePrefillScope native_scope(*impl_, native);
++    if (start_pos == 0) impl_->cached_native = native;
++
+     // Prefill remaining prompt tokens in chunks of kMaxChunk (always computing logits only on final token!).
+     const bool prof = impl_->prof_rounds;
+     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
+@@ -10046,15 +10126,18 @@
+     // Preserve the original callback/cancel boundaries and prefix-cache semantics.
+     const bool pair_pp = !on_prefill && !reuse_prefix && !cached && pos0_override<0 &&
+                          !cache_prefix_override && use_dflash && impl_->s2_ready(chunk_cap);
+-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
++    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt;) {
+         if(pair_pp && pos+2*chunk_cap<=tap_start_pos && n_prompt-off >= 2*chunk_cap+2048){
+             impl_->s2_forward(prompt_ids.data()+off,chunk_cap,pos);
+             pos+=2*chunk_cap;
+-            off+=chunk_cap;
++            off+=2*chunk_cap;
+             impl_->draft_kv_valid_from=std::max(impl_->draft_kv_valid_from,static_cast<int64_t>(pos));
+             continue;
+         }
+-        const int chunk = std::min(chunk_cap, n_prompt - off);
++        // A restored prefix can end inside a tile. Only its leading fragment
++        // should miss the aligned kernel, not all remaining full chunks.
++        const int limit = native ? chunk_cap - (pos % chunk_cap) : chunk_cap;
++        const int chunk = std::min(limit, n_prompt - off);
+         const bool is_last = (off + chunk == n_prompt);
+         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
+         if (use_dflash && !need_taps) {
+@@ -10079,6 +10162,7 @@
+         prof_pp_target_s += (tp1 - tp0);
+         prof_pp_taps_s += (tp2 - tp1);
+         pos += chunk;
++        off += chunk;
+         if (on_prefill) {
+             const int td = impl_->model.num_gpus - 1;
+             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
+@@ -10098,7 +10182,7 @@
+                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
+             }
+             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
+-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
++            if (!on_prefill(off, n_prompt, elapsed_ms)) {
+                 stats.pp_s = now_sec() - t_setup_done;
+                 stats.wall_s = now_sec() - t_start;
+                 return {};
+@@ -10147,6 +10231,11 @@
+     if (pen_on) pen_hist.push_back(tok);
+
+     const double t_pp_done = now_sec();
++    impl_->native_prefill = false;
++    if (impl_->native_ready) {
++        std::fprintf(stderr, "[nvfp4-attn] prompt=%d cached=%d policy=%s calls=%d\n",
++                     n_prompt, cached, native ? "native" : "baseline", impl_->native_calls);
++    }
+     stats.pp_s = t_pp_done - t_setup_done;
+     if (prof) {
+         std::fprintf(stderr, "[PROFILE] pp_target=%.2fms pp_taps=%.2fms pp_total=%.2fms\n",
+@@ -10184,7 +10273,7 @@
+     if (reuse_prefix && pos0_override < 0 && cache_prefix_override == nullptr && !impl_->paged_batch_active && impl_->parallel_slots == 1 &&
+         impl_->disk_cache.enabled() && n_prompt >= impl_->disk_cache.min_tokens()) {
+         const int disk_backed = impl_->disk_cache.longest_backed_prefix(
+-            prompt_ids, impl_->target_sw_win, impl_->target_swa_ring_cap,
++            prompt_ids, native, impl_->target_sw_win, impl_->target_swa_ring_cap,
+             use_dflash, impl_->draft_sw_win, impl_->model.df_cfg.block_size);
+         if (disk_backed == 0 || (n_prompt - disk_backed) >= 256) {
+             impl_->cached_prompt = prompt_ids;
+diff --git a/engine/src/glimmer/glimmer_nvfp4_attn.cuh b/engine/src/glimmer/glimmer_nvfp4_attn.cuh
+new file mode 100644
+--- /dev/null
++++ b/engine/src/glimmer/glimmer_nvfp4_attn.cuh
+@@ -0,0 +1,318 @@
++// SM120a dense causal GQA (32 Q heads, 2 KV heads, head dim 128). Inputs: post-norm F32 Q and unmodified Glimmer KV.
++// One tile per 64 tokens per KV head. No head replication, sparsity or Sol-Exp.
++#pragma once
++#include "glimmer_flash_attn_tc.cuh"
++#include <cuda_fp8.h>
++#include <math_constants.h>
++
++namespace strata::glimmer::native_fp4 {
++namespace fa = strata::glimmer::fatc;
++using U = uint32_t;
++constexpr U full = 0xffffffffu;
++constexpr int warps = 8;
++
++// Each 8x64 slice occupies two warp-wide registers of FP4 data and one
++// UE4M3 scale word per row. g=lane/4 selects a row, c=lane%4 a group of 8.
++struct alignas(16) Slice { U x[2][32], sf[8]; };
++struct alignas(16) Tile { Slice k[2][8], v[16]; };
++static_assert(sizeof(Tile)==9216);
++// For the one 16-token group crossing a query's causal boundary, use the
++// original decoded V. A shared FP4 scale there would depend on future tokens.
++struct alignas(16) Diagonal { U v[16][2][32]; };
++static_assert(sizeof(Diagonal)==4096);
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 1200
++#error NVFP4 attention requires nvcc -arch=sm_120a
++#endif
++
++#ifdef __CUDA_ARCH__
++__device__ __forceinline__ U pack8(const float* x, float inv) {
++    U out;
++    asm("{ .reg .b8 a,b,c,d;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 a,%2,%1;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 b,%4,%3;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 c,%6,%5;\n"
++        "cvt.rn.satfinite.e2m1x2.f32 d,%8,%7;\n"
++        "mov.b32 %0,{a,b,c,d}; }"
++        : "=r"(out) : "f"(x[0]*inv),"f"(x[1]*inv),"f"(x[2]*inv),"f"(x[3]*inv),
++                      "f"(x[4]*inv),"f"(x[5]*inv),"f"(x[6]*inv),"f"(x[7]*inv));
++    return out;
++}
++
++// Consecutive lane pairs share a 16-element scale.
++__device__ __forceinline__ U quant(float (&a)[8], U& sc, bool residual=false) {
++    float peak=0;
++#pragma unroll
++    for(int j=0;j<8;++j) peak=fmaxf(peak,fabsf(a[j]));
++    peak=fmaxf(peak,__shfl_xor_sync(full,peak,1));
++    const __nv_fp8_e4m3 code(fminf(448.f,fmaxf(peak*(1.f/6),1.f/512)));
++    sc=code.__x;
++    float scale=float(code);
++    U q=pack8(a,__frcp_rn(scale));
++    if(residual) {
++#pragma unroll
++        for(int j=0;j<8;++j)
++            a[j]-=fa::detail::nvfp4_e2m1_deq((q>>(4*j))&15,0.5f*scale);
++    }
++    return q;
++}
++
++__device__ __forceinline__ U scales(U lo, U hi, int c) {
++    U s=lo|(hi<<16);
++    U other=__shfl_xor_sync(full,s,2);
++    return (c&2) ? (other|(s<<8)) : (s|(other<<8));
++}
++
++// Map the two columns per lane of each QK accumulator directly to PV's
++// eight consecutive tokens per register. No transpose inside the hot loop.
++__device__ __forceinline__ int token(int j, int col) {
++    return (j/4)*32+(col/2)*8+(j%4)*2+col%2;
++}
++#endif
++
++template<int Format>
++__global__ void prepare(const uint8_t* keys, const uint8_t* values, Tile* tiles, int start,
++                        Diagonal* diagonal, int pos) {
++#ifdef __CUDA_ARCH__
++    const int t=threadIdx.x, c=t%4, r=t/4;
++    const int h=blockIdx.y, base=start+blockIdx.x*64;
++    Tile& tile=tiles[2*blockIdx.x+h];
++    __shared__ __half sv[64][136];
++    // K: copy codes and microscale bytes exactly, without requantization.
++    const int i=r/8, g=r%8;
++    const uint8_t* key=keys+144*(base+token(i,g))+72*h;
++#pragma unroll
++    for(int half=0;half<2;++half) {
++        Slice& k=tile.k[half][i];
++        const uint8_t* src=key+36*half;
++#pragma unroll
++        for(int a=0;a<2;++a) {
++            const uint8_t* p=src+9*(a*2+c/2)+1+4*(c%2);
++            k.x[a][t%32]=U(p[0])|(U(p[1])<<8)|(U(p[2])<<16)|(U(p[3])<<24);
++        }
++        if(c==0) k.sf[g]=U(src[0])|(U(src[9])<<8)|(U(src[18])<<16)|(U(src[27])<<24);
++    }
++    // V's MMA reduction axis is time. Decode the original cache once to
++    // shared memory, then pack the transpose with new scales across tokens.
++#pragma unroll
++    for(int j=0;j<2;++j) {
++        int row=t/8+32*j, piece=t%8;
++        uint4 lo,hi;
++        fa::detail::decode_kv_piece16_to_h16<Format,true>(values,base+row,2,h,piece,lo,hi);
++        auto* dest=reinterpret_cast<uint4*>(&sv[row][16*piece]);
++        dest[0]=lo; dest[1]=hi;
++    }
++    __syncthreads();
++    if(base>=pos) {
++        const int group=t/64, w=(t/32)%2, row=16*group+8*w+2*c;
++        Diagonal& diag=diagonal[2*((base-pos)/16+group)+h];
++#pragma unroll
++        for(int j=0;j<16;++j) {
++            int d=j*8+g;
++            diag.v[j][w][t%32]=U(__half_as_ushort(sv[row][d])) |
++                               (U(__half_as_ushort(sv[row+1][d]))<<16);
++        }
++    }
++#pragma unroll
++    for(int j=0;j<2;++j) {
++        int dim=r+64*j;
++        Slice& v=tile.v[dim/8];
++        U sc[2];
++#pragma unroll
++        for(int a=0;a<2;++a) {
++            float x[8];
++#pragma unroll
++            for(int b=0;b<8;++b) x[b]=__half2float(sv[32*a+8*c+b][dim]);
++            v.x[a][t%32]=quant(x,sc[a]);
++        }
++        U s=scales(sc[0],sc[1],c);
++        if(c==0) v.sf[g]=s;
++    }
++#endif
++}
++
++#ifdef __CUDA_ARCH__
++struct A { U x[4],sf; };
++__device__ __forceinline__ void multiply(float (&d)[4], const A& a, const Slice& b, int lane) {
++    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10,{0,0}, %11,{0,0};"
++        : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
++        : "r"(a.x[0]),"r"(a.x[1]),"r"(a.x[2]),"r"(a.x[3]),
++          "r"(b.x[0][lane]),"r"(b.x[1][lane]),"r"(a.sf),"r"(b.sf[lane/4]));
++}
++
++template<bool CorrectQ>
++__device__ __forceinline__ void load_q(const float* q, int c, A (&a)[2], A (&res)[2]) {
++#pragma unroll
++    for(int half=0;half<2;++half) {
++        U sf[2][2], sr[2][2];
++#pragma unroll
++        for(int r=0;r<2;++r) {
++#pragma unroll
++            for(int w=0;w<2;++w) {
++                float x[8];
++#pragma unroll
++                for(int j=0;j<8;++j)
++                    x[j]=q[r*8*4096+half*64+w*32+c*8+j];
++                a[half].x[2*w+r]=quant(x,sf[r][w],CorrectQ);
++                if constexpr(CorrectQ) res[half].x[2*w+r]=quant(x,sr[r][w]);
++            }
++        }
++        a[half].sf=scales(sf[c%2][0],sf[c%2][1],c);
++        if constexpr(CorrectQ) res[half].sf=scales(sr[c%2][0],sr[c%2][1],c);
++    }
++}
++
++__device__ __forceinline__ void issue(Tile& dst, const Tile* src) {
++    for(int off=threadIdx.x*16;off<sizeof(Tile);off+=warps*32*16)
++        fa::detail::cp16_async(reinterpret_cast<uint8_t*>(&dst)+off,
++                       reinterpret_cast<const uint8_t*>(src)+off);
++    fa::detail::cp_commit();
++}
++#endif
++
++// Reuse S4's FP32 segment state: numerator, base-2 row max and denominator.
++// No partial tiles. Host checks all shape and segment constraints.
++template<bool CorrectQ>
++__global__ void __launch_bounds__(warps*32, CorrectQ ? 1 : 2) attend(
++    const float* __restrict__ q, const Tile* __restrict__ tiles, float* __restrict__ out,
++    float* __restrict__ maxima, float* __restrict__ sums, int pos, int start, int end, bool last,
++    const Diagonal* __restrict__ diagonal) {
++#ifdef __CUDA_ARCH__
++    constexpr int rows=warps*16;
++    constexpr float scale=1.4426950408889634f/11.31370849898476f;
++    int h=blockIdx.x, lane=threadIdx.x%32, g=lane/4, c=lane%4;
++    int base=(gridDim.y-1-blockIdx.y)*rows;
++    int row=base+16*(threadIdx.x/32)+g;
++    int idx=row*32+h;
++    int stop=min(end,pos+base+rows);
++    if(start>=stop) return;
++    __shared__ Tile ring[2];
++    __shared__ U diag_p[warps][16][8];
++    auto& pd=diag_p[threadIdx.x/32];
++    const Tile* kv=tiles+h/16;
++    issue(ring[0],kv);
++    A a[2],res[2];
++    load_q<CorrectQ>(q+idx*128,c,a,res);
++    float m[2],l[2],acc[16][4];
++#pragma unroll
++    for(int r=0;r<2;++r) {
++        int n=idx+r*8*32;
++        m[r]=start ? maxima[n] : -CUDART_INF_F;
++        l[r]=start ? sums[n] : 0.f;
++#pragma unroll
++        for(int j=0;j<16;++j) {
++            int off=n*128+8*j+2*c;
++            acc[j][2*r]=start ? out[off] : 0.f;
++            acc[j][2*r+1]=start ? out[off+1] : 0.f;
++        }
++    }
++    for(int k=start, b=0;k<stop;k+=64,++b) {
++        fa::detail::cp_wait0();
++        __syncthreads();
++        if(k+64<stop) issue(ring[(b+1)%2],kv+2*(b+1));
++        const Tile& tile=ring[b%2];
++        float s[8][4]={};
++#pragma unroll
++        for(int j=0;j<8;++j) {
++#pragma unroll
++            for(int d=0;d<2;++d) {
++                multiply(s[j],a[d],tile.k[d][j],lane);
++                if constexpr(CorrectQ) multiply(s[j],res[d],tile.k[d][j],lane);
++            }
++        }
++        // Once the causal frontier is reached, mask individual scores.
++        if(k+63>pos+row) {
++#pragma unroll
++            for(int j=0;j<8;++j) {
++#pragma unroll
++                for(int i=0;i<4;++i)
++                    if(k+token(j,c*2+i%2)>pos+row+8*(i/2)) s[j][i]=-CUDART_INF_F;
++            }
++        }
++        A p;
++        U sf[2][2];
++#pragma unroll
++        for(int r=0;r<2;++r) {
++            float mx=-CUDART_INF_F;
++#pragma unroll
++            for(int j=0;j<8;++j)
++                mx=fmaxf(mx,fmaxf(s[j][r*2],s[j][r*2+1]));
++            mx=fmaxf(mx,__shfl_xor_sync(full,mx,1));
++            mx=fmaxf(mx,__shfl_xor_sync(full,mx,2));
++            float next=fmaxf(mx*scale,m[r]);
++            float old=exp2f(m[r]-next);
++            m[r]=next;
++            float sum=0.f;
++#pragma unroll
++            for(int w=0;w<2;++w) {
++                float vals[8];
++#pragma unroll
++                for(int j=0;j<8;++j) {
++                    float v=exp2f(fmaf(s[4*w+j/2][2*r+j%2],scale,-next));
++                    sum+=v;
++                    vals[j]=v*1536.f;
++                }
++                U packed=quant(vals,sf[r][w]);
++                if(k+32*w+8*(c&2)==((pos+row)&~15)) {
++#pragma unroll
++                    for(int z=0;z<4;++z)
++                        pd[g+8*r][4*(c%2)+z]=fa::detail::pack_h2(vals[2*z],vals[2*z+1]);
++                    packed=0;
++                }
++                p.x[2*w+r]=packed;
++            }
++            sum+=__shfl_xor_sync(full,sum,1);
++            sum+=__shfl_xor_sync(full,sum,2);
++            l[r]=fmaf(l[r],old,sum);
++#pragma unroll
++            for(int j=0;j<16;++j) {
++                acc[j][2*r]*=old;
++                acc[j][2*r+1]*=old;
++            }
++        }
++        p.sf=scales(sf[c%2][0],sf[c%2][1],c);
++#pragma unroll
++        for(int j=0;j<16;++j) multiply(acc[j],p,tile.v[j],lane);
++    }
++    // Later tiles in this CTA are fully masked for this warp. The saved
++    // diagonal weights already use its final row maximum and the same 1536x.
++    if(last) {
++        __syncwarp();
++        U prob[4]={pd[g][c],pd[g+8][c],pd[g][c+4],pd[g+8][c+4]};
++        const Diagonal& diag=diagonal[2*(row/16)+h/16];
++#pragma unroll
++        for(int j=0;j<16;++j)
++            fa::detail::mma_f16_f32_m16n8k16(acc[j],prob,diag.v[j][0][lane],diag.v[j][1][lane]);
++    }
++#pragma unroll
++    for(int r=0;r<2;++r) {
++        int n=idx+8*r*32;
++        float inv=last ? 1.f/(1536.f*l[r]) : 1.f;
++        if(!last && c==0) { maxima[n]=m[r]; sums[n]=l[r]; }
++#pragma unroll
++        for(int j=0;j<16;++j) {
++            int off=n*128+8*j+2*c;
++            out[off]=acc[j][2*r]*inv;
++            out[off+1]=acc[j][2*r+1]*inv;
++        }
++    }
++#endif
++}
++template<bool CorrectQ>
++inline void launch(int fmt, const uint8_t* k, const uint8_t* v,
++                   Tile* tiles, const float* q, float* out, float* m, float* l,
++                   int t, int pos, int start, int end, cudaStream_t stream) {
++    dim3 prep((end-start)/64,2);
++    auto* diag=reinterpret_cast<Diagonal*>(tiles+2*((end-start)/64));
++    if(fmt==fa::kKvNvFp4) prepare<fa::kKvNvFp4><<<prep,256,0,stream>>>(k,v,tiles,start,diag,pos);
++    else prepare<fa::kKvNvFp4V2><<<prep,256,0,stream>>>(k,v,tiles,start,diag,pos);
++    dim3 grid(32,t/(warps*16));
++    attend<CorrectQ><<<grid,warps*32,0,stream>>>(q,tiles,out,m,l,pos,start,end,end==pos+t,diag);
++}
++
++inline size_t scratch_bytes(size_t keys, size_t rows) {
++    return (keys / 64) * 2 * sizeof(Tile) + (rows / 16) * 2 * sizeof(Diagonal);
++}
++
++} // namespace strata::glimmer::native_fp4

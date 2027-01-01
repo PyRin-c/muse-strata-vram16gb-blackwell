@@ -55,6 +55,7 @@ NO_DRAFT=0
 NO_SUFFIX=0
 NO_ELASTIC=0
 NO_SM120_OPT=0
+NO_NVFP4_ATTN=0
 RAW_ENGINE=0
 DRY_RUN=0
 
@@ -90,7 +91,8 @@ Options:
   --no-draft                   Disable DFlash-2 speculative decoding
   --no-suffix                  Disable Strata Suffix speculative decoding
   --no-elastic                 Disable Strata elastic KV allocation
-  --no-sm120-opt               Disable Blackwell SM120 S1/S2/S4/M1 optimizations (default: ON)
+  --no-sm120-opt               Disable Blackwell SM120 optimizations including native attention
+  --no-nvfp4-attn              Disable native NVFP4 Global Prefill (default: ON when supported)
   --raw-engine                 Launch raw strata-glimmer --serve without Python HTTP server
   --dry-run                    Print resolved configuration/command without launching
   -h, --help                   Show this help message
@@ -127,6 +129,7 @@ while [[ $# -gt 0 ]]; do
     --no-suffix)             NO_SUFFIX=1; shift ;;
     --no-elastic)            NO_ELASTIC=1; shift ;;
     --no-sm120-opt)          NO_SM120_OPT=1; shift ;;
+    --no-nvfp4-attn)         NO_NVFP4_ATTN=1; shift ;;
     --raw-engine)            RAW_ENGINE=1; shift ;;
     --dry-run)               DRY_RUN=1; shift ;;
     -h|--help)               usage; exit 0 ;;
@@ -438,7 +441,7 @@ if [[ "${ENGINE}" == "strata" ]]; then
   fi
   [[ "${PARALLEL}" -gt 1 ]] && ENGINE_ARGS+=(--parallel "${PARALLEL}")
 
-  # Blackwell SM120 opt-in optimizations (patches 0008-0011):
+  # Blackwell SM120 optimizations (patches 0008-0011, 0013):
   # Enable by default in the launcher while honoring explicit caller overrides.
   # Each patch safely falls back when preconditions are not met (e.g., M1 at <=512K).
   if [[ "${NO_SM120_OPT}" -eq 1 ]]; then
@@ -446,14 +449,18 @@ if [[ "${ENGINE}" == "strata" ]]; then
     SM120_S2_PAIR="0"
     SM120_S4_GLOBAL="0"
     SM120_M1_POOL="0"
+    SM120_NVFP4_ATTN="0"
     SM120_LABEL="OFF (--no-sm120-opt)"
   else
     SM120_S1_LUT="${GLIMMER_S1_LUT:-1}"
     SM120_S2_PAIR="${GLIMMER_S2_PAIR:-1}"
     SM120_S4_GLOBAL="${GLIMMER_S4_GLOBAL:-1}"
     SM120_M1_POOL="${GLIMMER_M1_POOL:-1}"
-    SM120_LABEL="S1=${SM120_S1_LUT} S2=${SM120_S2_PAIR} S4=${SM120_S4_GLOBAL} M1=${SM120_M1_POOL} (auto-guard)"
+    SM120_NVFP4_ATTN="${GLIMMER_NVFP4_ATTN:-1}"
+    if [[ "${NO_NVFP4_ATTN}" -eq 1 ]]; then SM120_NVFP4_ATTN="0"; fi
+    SM120_LABEL="S1=${SM120_S1_LUT} S2=${SM120_S2_PAIR} S4=${SM120_S4_GLOBAL} M1=${SM120_M1_POOL} NVFP4-attn=${SM120_NVFP4_ATTN} (auto-guard)"
   fi
+  export GLIMMER_NVFP4_ATTN="${SM120_NVFP4_ATTN}"
 
   if [[ "${RAW_ENGINE}" -eq 1 ]]; then
     echo "[serve] Raw Strata engine mode: ${ENGINE_BIN} --serve ${ENGINE_ARGS[*]}"
@@ -532,7 +539,7 @@ PYEOF
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[dry-run] Python: ${PY_BIN}"
-    echo "[dry-run] SM120 Env: GLIMMER_S1_LUT=${SM120_S1_LUT} GLIMMER_S2_PAIR=${SM120_S2_PAIR} GLIMMER_S4_GLOBAL=${SM120_S4_GLOBAL} GLIMMER_M1_POOL=${SM120_M1_POOL}"
+    echo "[dry-run] SM120 Env: GLIMMER_S1_LUT=${SM120_S1_LUT} GLIMMER_S2_PAIR=${SM120_S2_PAIR} GLIMMER_S4_GLOBAL=${SM120_S4_GLOBAL} GLIMMER_M1_POOL=${SM120_M1_POOL} GLIMMER_NVFP4_ATTN=${SM120_NVFP4_ATTN}"
     echo "${CFG_JSON}"
     exit 0
   fi

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Native NVFP4 prefill defaults to on for supported SM120 configurations. Pass --no-nvfp4-attn to disable it.
 # Launch muse-strata-vram16gb-blackwell in 1M (1,048,576) context mode (Linux).
 # Accepts all options supported by scripts/serve_core.sh (--build, --download, --disk-cache-dir, --port, --dry-run, etc.).
 set -euo pipefail
